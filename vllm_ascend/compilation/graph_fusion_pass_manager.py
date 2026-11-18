@@ -69,9 +69,9 @@ class GraphFusionPassManager:
             self.passes.append(QKNormRopeFusionPass(config))
 
         if self.ascend_compilation_config.fuse_muls_add and profile.supports(HardwareCapability.GRAPH_MULS_ADD_FUSION):
-            from .passes.muls_add_pass import MulsAddFusionPass
+            from .passes.scale_and_add_pass import ScaleAndAddFusionPass
 
-            self.passes.append(MulsAddFusionPass(config))
+            self.passes.append(ScaleAndAddFusionPass(config))
         fuse_gemm_comms = enable_sp(config)
         if fuse_gemm_comms and profile.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION):
             from .passes.mm_reduce_scatter_fusion_pass import MatmulReduceScatterFusionPass
