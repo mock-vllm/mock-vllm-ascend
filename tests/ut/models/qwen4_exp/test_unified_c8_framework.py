@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
+from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
@@ -201,10 +202,41 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
         _allocate_mrv2_kv_cache(config, monkeypatch)
 
 
+def test_qsa_mxfp8_rejects_invalid_cache_before_rebinding(monkeypatch):
+    layer, _ = _make_qsa(monkeypatch)
+    original = torch.empty(0)
+    layer.kv_cache = original
+    for invalid in (torch.empty(4), (torch.empty(0), torch.empty(0))):
+        with pytest.raises(ValueError, match="K/V and two scale caches"):
+            layer.bind_kv_cache(invalid)
+        assert layer.kv_cache is original
+
+
+def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypatch):
+    layer, _ = _make_qsa(monkeypatch, draft=True, heads=2)
+    block_size, width = 4, layer.num_kv_heads * layer.head_dim
+    # Keep padding between blocks so a contiguous reshape would address the wrong rows.
+    storage = torch.zeros(3, 2 * block_size * width + 16, dtype=torch.bfloat16)
+    cache = storage[:, :-16].view(3, 2, block_size, width)
+    layer.bind_kv_cache(cache)
+    key, value = layer.kv_cache
+    assert key.shape == value.shape == (3, block_size, layer.num_kv_heads, layer.head_dim)
+    key.fill_(1)
+    value.fill_(2)
+    assert torch.all(cache[:, 0] == 1) and torch.all(cache[:, 1] == 2)
+    assert not storage[:, -16:].any()
+
+    views = layer.kv_cache
+    layer.bind_kv_cache(views)
+    assert layer.kv_cache is views
+    layer.hisparse_cache = Mock()
+    layer.bind_kv_cache(cache)
+    assert layer.kv_cache is cache
+
+
 @pytest.mark.parametrize("hnd", [False, True])
 def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
     owner, _ = _make_qsa(monkeypatch, heads=2)
@@ -224,17 +256,13 @@ def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     expected = packed(channels)
     context = {"gbsa": owner}
     bind_kv_cache_to_layers({"gbsa": (key, key, torch.empty(1), cache)}, context)
-    runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
-    runner.compilation_config = SimpleNamespace(static_forward_context=context)
-    runner._fill_c8_mxfp_v_scale_caches()
     assert torch.equal(cache, expected)
-    assert not runner._c8_mxfp_v_scale_caches[0].refill_on_reuse
+    assert not owner.mxfp_v_scale.shared_pages
     reciprocal = owner.v_cache_scale_reciprocal
     before = reciprocal.clone()
     scale.add_(1)
     scale[0] = 0
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=True)
+    refresh_mxfp_v_scales(context.values(), kv_resident=True)
     assert reciprocal.data_ptr() == owner.v_cache_scale_reciprocal.data_ptr()
     assert reciprocal[0] == 1 and torch.equal(reciprocal[1:], before[1:] / 2)
     updated = channels + 1
@@ -244,18 +272,19 @@ def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, hnd):
     # A weights-only wake must defer page writes until the KV pool is mapped.
     cache.zero_()
     scale.zero_()
-    runner.restore_c8_mxfp_scale_weights()
+    restore_mxfp_v_scales(context.values(), ["weights"])
     assert torch.equal(scale, updated)
     # An explicitly loaded all-zero calibration is valid, unlike discarded memory.
     scale.zero_()
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=False)
+    refresh_mxfp_v_scales(context.values(), kv_resident=False)
     assert torch.all(reciprocal == 1)
     scale.copy_(channels)
-    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=False)
+    refresh_mxfp_v_scales(context.values(), kv_resident=False)
     assert torch.equal(reciprocal, before)
     assert torch.count_nonzero(cache) == 0
     scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    restore_mxfp_v_scales(context.values(), ["kv_cache"])
+    assert torch.count_nonzero(scale) == 0
     assert torch.equal(cache, expected)
 
 
