@@ -150,8 +150,13 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             pcp_size = raw_pcp if isinstance(raw_pcp, int) and not isinstance(raw_pcp, bool) and raw_pcp > 0 else 1
             self.tp_size = tp_size * dp_size * pcp_size
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
-        if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
-            raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
+            if self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
+                raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
+            if _MODELSLIM_SCALE_BIAS_PARTITIONS % self.tp_size != 0:
+                raise ValueError(
+                    f"ModelSlim W4A8 MoE TP size ({self.tp_size}) must divide {_MODELSLIM_SCALE_BIAS_PARTITIONS}."
+                )
 
         try:
             device_group = get_mc2_group().device_group

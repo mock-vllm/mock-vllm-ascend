@@ -479,6 +479,9 @@ class TestAscendW4A8DynamicFusedMoEEpFalseDpTp(TestBase):
         with self.assertRaisesRegex(ValueError, "moe part tp>16"):
             self._build_method(enable_expert_parallel=False, tp_size=2, dp_size=16, pcp_size=1)
 
+        with self.assertRaisesRegex(ValueError, "must divide 16"):
+            self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=3, pcp_size=1)
+
     def test_supports_fused_activation_disables_fused_silu_when_moe_tp_gt_1(self):
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
