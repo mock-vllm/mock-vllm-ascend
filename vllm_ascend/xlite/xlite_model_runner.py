@@ -104,10 +104,22 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 
-        enable_sparse_sfa_c8 = self.vllm_config.cache_config.cache_dtype in ["fp8", "int8"]
-        enable_sparse_li_c8 = self.vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
-        if enable_sparse_sfa_c8 or enable_sparse_li_c8:
-            logger.error("xlite does not currently support Sparse SFA/LI C8.")
+        # The adapters wire int8 sparse SFA/LI C8 (masks + cache planes); everything else in the
+        # native sparse-C8 family stays unsupported.
+        ascend_config = get_ascend_config()
+        cache_dtype = self.vllm_config.cache_config.cache_dtype
+        indexer_kv_dtype = self.vllm_config.attention_config.indexer_kv_dtype
+        if (
+            ascend_config.enable_sparse_sfa_turboquant
+            or ascend_config.enable_sparse_li_c4
+            or (ascend_config.enable_sparse_sfa_c8 and cache_dtype != "int8")
+            or (ascend_config.enable_sparse_li_c8 and indexer_kv_dtype != "int8")
+        ):
+            logger.error(
+                "xlite only supports int8 sparse SFA/LI C8 caches; got cache_dtype=%s indexer_kv_dtype=%s.",
+                cache_dtype,
+                indexer_kv_dtype,
+            )
 
     @property
     def uniform_decode_query_len(self) -> int:
