@@ -1,0 +1,4 @@
+pr: 25859
+entries:
+  - category: dependency
+    text: Upgraded the triton-ascend dependency from 3.6.0.post2 to 3.6.0.post3.
