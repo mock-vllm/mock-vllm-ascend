@@ -189,8 +189,8 @@ jobs:
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
     outputs:
-      # Primary vLLM ref for this branch: main / *-dev use the verified vLLM
-      # main commit, releases/v* use the pinned release tag.
+      # Primary vLLM ref for this branch: main uses the verified vLLM main
+      # commit, releases/v* use the pinned release tag.
       vllm_ref: ${{ steps.vllm.outputs.vllm_ref }}
       # Which rule produced vllm_ref: "main" or "release".
       target: ${{ steps.vllm.outputs.target }}
@@ -245,7 +245,7 @@ jobs:
       - name: Prepare CI metadata
         id: vllm
         env:
-          # pull_request target branch. main / *-dev track upstream main;
+          # pull_request target branch. main tracks upstream main;
           # releases/v* are frozen and must only be tested against the
           # matched vLLM release tag.
           BASE_REF: ${{ github.base_ref }}
