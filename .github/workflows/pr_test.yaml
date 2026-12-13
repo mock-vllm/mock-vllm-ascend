@@ -16,6 +16,65 @@
 #
 
 name: E2E
+#
+# ============ Reader's guide: labels and job graph ============
+#
+# This workflow is the PR gate. It contains the lint job, the test-selection
+# logic, and the E2E execution. Its behavior is driven by exactly one axis:
+# which run-enabling label the PR carries at the moment of the event that
+# started this run. The truth table:
+#
+#  Label at event time   | recommend-tests | selection scope | CPU UT | NPU E2E |
+#  ----------------------+-----------------+-----------------+--------+---------+
+#  none                  | runs            | recommended (or | runs   | skipped |
+#                        |                 | "all" if the PR |        |         |
+#                        |                 | touches CI      |        |         |
+#                        |                 | pipeline files) |        |         |
+#  ready-precise         | runs            | recommended     | runs   | runs    |
+#  ci-run (/run comment) | runs            | recommended     | runs   | runs    |
+#  main2main             | skipped         | "all"           | runs   | runs    |
+#                        |                 |                 |        | (2 vllm |
+#                        |                 |                 |        | versions)|
+#  ready-a5 (+ready-precise) | runs  | recommended + A5 | runs | A5 suite |
+#  ready-a5 alone            | skipped   | nothing | runs | skipped |
+#  skip_ci               | skipped         | skipped         | skipped| skipped |
+#
+# Rules that hold for every row:
+# - A PR that changes the test-selection or execution pipeline itself
+#   (ci_pipeline_logic paths) is never trusted with a precise
+#   recommendation: it always selects the full suite, with or without a
+#   label.
+# - Unlabeled PRs run selection and CPU UT (the cheap tier) so the
+#   recommendation is already validated when a label or /run arrives; only
+#   the NPU runner pool is held back until a run-enabling label or a /run
+#   comment.
+# - Any other label (not in the run-enabling list) creates only skipped
+#   jobs, under the "ci-ignored" check name, and can never replace a real
+#   ci-gate verdict.
+#
+# Job dependency graph (needs:, left to right):
+#
+#   check-revert-waiver
+#        └─> pre-commit ──┬─> recommend-tests ─> select-tests ─┬─> cpu-ut ─┐
+#                         ├─> prepare-csrc-cache ──────────────┤           │
+#                         └─> upload-pr-context                │           │
+#                            select-tests ─> run-selected-tests(+upstream, a5)
+#                                                │  (needs cpu-ut when UT in scope)
+#                                                ▼
+#                          gate (ci-gate) <─ all of the above
+#
+# - pre-commit also runs dorny/paths-filter, whose outputs (src,
+#   ci_pipeline_logic, ci_pipeline_config, ut_relevant) feed select-tests.
+# - select-tests is the single producer of test_groups / base_sha /
+#   has_tests consumed by every execution job.
+# - gate is the only producer of the required "ci-gate" check and always
+#   runs (!cancelled()), so failures surface as a failed required check
+#   rather than a skipped one.
+#
+# Per-job ifs, selection modes, and the ignored-label handling are commented
+# at each job below; read this block first, then the job that interests you.
+#
+# ============ end reader's guide ============
 # Keep the ignored-label prefix in sync with run selectors and workflow_run
 # followers, which must distinguish these skipped runs from actual CI.
 run-name: >-
@@ -39,7 +98,6 @@ on:
       - labeled
     branches:
       - 'main'
-      - '*-dev'
       - 'releases/v*'
   # NOTE: this workflow must NOT also trigger on `pull_request_review`. A
   # review-event run would create a skipped `ci-gate` check-run under the
