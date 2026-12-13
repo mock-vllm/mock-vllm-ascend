@@ -139,9 +139,16 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         # Only per-channel W4A8 is supported, this parameter will be removed soon.
         self.is_per_channel_weight = True
         self.quant_method = vllm_config.quant_config.get_name()
-        self.tp_size = (
-            1 if vllm_config.parallel_config.enable_expert_parallel else get_tensor_model_parallel_world_size()
-        )
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.enable_expert_parallel:
+            self.tp_size = 1
+        else:
+            tp_size = get_tensor_model_parallel_world_size()
+            raw_dp = getattr(parallel_config, "data_parallel_size", 1)
+            dp_size = raw_dp if isinstance(raw_dp, int) and not isinstance(raw_dp, bool) and raw_dp > 0 else 1
+            raw_pcp = getattr(parallel_config, "prefill_context_parallel_size", 1)
+            pcp_size = raw_pcp if isinstance(raw_pcp, int) and not isinstance(raw_pcp, bool) and raw_pcp > 0 else 1
+            self.tp_size = tp_size * dp_size * pcp_size
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         if self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size > _MODELSLIM_SCALE_BIAS_PARTITIONS:
             raise ValueError(f"The current weight does not support moe part tp>{_MODELSLIM_SCALE_BIAS_PARTITIONS}.")
@@ -512,8 +519,11 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
         if not super().supports_fused_activation(activation):
             return False
-        if MoEActivation(activation) == MoEActivation.SITU:
+        act = MoEActivation(activation)
+        if act == MoEActivation.SITU:
             return get_current_hardware_profile().supports(HardwareCapability.GMM1_SITU_QUANT_MSD)
+        if act == MoEActivation.SILU and self.tp_size > 1:
+            return False
         return True
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
