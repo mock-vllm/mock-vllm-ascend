@@ -229,21 +229,38 @@ def _hc_gate_mix_1d_kernel(
         tl.store(out_ptr + row * stride_o + h_offs, acc.to(out_ptr.dtype.element_ty))
 
 
+def _validate_hc_hidden_dims(tensor: torch.Tensor, hc_count: int, name: str) -> tuple[int, int, int]:
+    if tensor.ndim != 2:
+        raise ValueError(f"{name} must be a 2D tensor, got ndim={tensor.ndim}")
+    if hc_count <= 0 or not _is_power_of_two(hc_count):
+        raise ValueError(f"hc_count must be a positive power of two, got {hc_count}")
+    rows, dim = tensor.shape
+    if dim % hc_count != 0:
+        raise ValueError(f"{name} width {dim} must be divisible by hc_count={hc_count}")
+    h = dim // hc_count
+    if not (_MIN_HIDDEN_SIZE <= h <= _MAX_HIDDEN_SIZE and _is_power_of_two(h)):
+        raise ValueError(
+            f"{name} per-stream hidden size must be a power of two in [{_MIN_HIDDEN_SIZE}, {_MAX_HIDDEN_SIZE}], got {h}"
+        )
+    return rows, dim, h
+
+
 def _a5_grouped_gemma_rmsnorm(
     x: torch.Tensor,
     gamma: torch.Tensor,
     eps: float,
     hc_count: int,
 ) -> torch.Tensor:
+    rows, dim, h = _validate_hc_hidden_dims(x, hc_count, "x")
+    if gamma.ndim != 1 or gamma.numel() != dim:
+        raise ValueError(f"gamma must be 1D with {dim} elements, got shape {tuple(gamma.shape)}")
     if x.stride(1) != 1:
         x = x.contiguous()
     if gamma.stride(0) != 1:
         gamma = gamma.contiguous()
-    rows, dim = x.shape
     xn = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if rows == 0:
         return xn
-    h = dim // hc_count
     _grouped_gemma_rmsnorm_ubgamma_kernel[_grid_for_hc(rows, hc_count)](
         x,
         gamma,
@@ -276,6 +293,13 @@ def _a5_combine_final_norm(
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, dim, h = _validate_hc_hidden_dims(residual, hc_count, "residual")
+    if block_output.ndim != 2 or block_output.shape != (rows, h):
+        raise ValueError(f"block_output must have shape {(rows, h)}, got {tuple(block_output.shape)}")
+    if prev_injection is not None and (prev_injection.ndim != 2 or prev_injection.shape != (rows, hc_count)):
+        raise ValueError(f"prev_injection must have shape {(rows, hc_count)}, got {tuple(prev_injection.shape)}")
+    if gamma.ndim != 1 or gamma.numel() != dim:
+        raise ValueError(f"gamma must be 1D with {dim} elements, got shape {tuple(gamma.shape)}")
     if residual.stride(1) != 1:
         residual = residual.contiguous()
     if block_output.stride(1) != 1:
@@ -284,12 +308,10 @@ def _a5_combine_final_norm(
         prev_injection = prev_injection.contiguous()
     if gamma.stride(0) != 1:
         gamma = gamma.contiguous()
-    rows, dim = residual.shape
     res_out = torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
     xn = torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
     if rows == 0:
         return res_out, xn
-    h = dim // hc_count
     has_inj = prev_injection is not None
     inj_arg = prev_injection if prev_injection is not None else residual
     inj_stride = prev_injection.stride(0) if prev_injection is not None else residual.stride(0)
@@ -335,6 +357,15 @@ def _a5_silu_and_inj(
     hc_count: int,
     use_combine: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if down_out.ndim != 2:
+        raise ValueError(f"down_out must be a 2D tensor, got ndim={down_out.ndim}")
+    if hc_count <= 0 or not _is_power_of_two(hc_count):
+        raise ValueError(f"hc_count must be a positive power of two, got {hc_count}")
+    if not (0 < lowrank <= _MAX_LOWRANK and _is_power_of_two(lowrank)):
+        raise ValueError(f"lowrank must be a power of two in (0, {_MAX_LOWRANK}], got {lowrank}")
+    min_width = lowrank + hc_count if use_combine else lowrank
+    if down_out.shape[1] < min_width:
+        raise ValueError(f"down_out width {down_out.shape[1]} must be at least {min_width}")
     if down_out.stride(1) != 1:
         down_out = down_out.contiguous()
     rows = down_out.shape[0]
@@ -345,13 +376,15 @@ def _a5_silu_and_inj(
         return low, inj
     init_device_properties_triton()
     num_aiv = max(1, get_vectorcore_num())
+    inj_arg = inj if use_combine else low
+    inj_stride = inj.stride(0) if use_combine else low.stride(0)
     _hc_silu_and_inj_1d_kernel[(min(num_aiv, rows),)](
         down_out,
         low,
-        inj,
+        inj_arg,
         down_out.stride(0),
         low.stride(0),
-        inj.stride(0),
+        inj_stride,
         rows,
         R=lowrank,
         HC=hc_count,
@@ -379,12 +412,13 @@ def _a5_gate_mix(
     gate: torch.Tensor,
     hc_count: int,
 ) -> torch.Tensor:
+    rows, _dim, h = _validate_hc_hidden_dims(xn, hc_count, "xn")
+    if gate.shape != xn.shape:
+        raise ValueError(f"gate shape {tuple(gate.shape)} must match xn shape {tuple(xn.shape)}")
     if xn.stride(1) != 1:
         xn = xn.contiguous()
     if gate.stride(1) != 1:
         gate = gate.contiguous()
-    rows, dim = xn.shape
-    h = dim // hc_count
     out = torch.empty((rows, h), dtype=xn.dtype, device=xn.device)
     if rows == 0:
         return out
@@ -421,24 +455,28 @@ direct_register_custom_op(
     op_func=_a5_grouped_gemma_rmsnorm,
     mutates_args=[],
     fake_impl=_a5_grouped_gemma_rmsnorm_fake,
+    dispatch_key="PrivateUse1",
 )
 direct_register_custom_op(
     op_name="qwen4_exp_a5_combine_final_norm",
     op_func=_a5_combine_final_norm,
     mutates_args=[],
     fake_impl=_a5_combine_final_norm_fake,
+    dispatch_key="PrivateUse1",
 )
 direct_register_custom_op(
     op_name="qwen4_exp_a5_silu_and_inj",
     op_func=_a5_silu_and_inj,
     mutates_args=[],
     fake_impl=_a5_silu_and_inj_fake,
+    dispatch_key="PrivateUse1",
 )
 direct_register_custom_op(
     op_name="qwen4_exp_a5_gate_mix",
     op_func=_a5_gate_mix,
     mutates_args=[],
     fake_impl=_a5_gate_mix_fake,
+    dispatch_key="PrivateUse1",
 )
 
 

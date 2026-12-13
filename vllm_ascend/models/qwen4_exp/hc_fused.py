@@ -89,6 +89,7 @@ class AscendTextGatedResidual(GatedResidual):
             self._cann_textgr_available = True
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
             self._cann_textgr_available = False
+            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
             if not (
                 HAS_TRITON
                 and supports_a5_decomposed_textgr()
@@ -97,6 +98,8 @@ class AscendTextGatedResidual(GatedResidual):
                     self.hidden_size,
                     self.config.hc_lowrank,
                 )
+                and down.weight.dtype in (torch.bfloat16, torch.float16)
+                and self.input_mix_weight_up.weight.dtype == down.weight.dtype
             ):
                 self._textgr_enabled = False
                 logger.warning_once(
@@ -166,6 +169,10 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
+        if hidden_states.ndim != 2 or hidden_states.shape[-1] != self.hyper_hidden_size:
+            raise ValueError("TextGatedResidual model input must be [tokens, C*H]")
+        if self._textgr_gamma is None:
+            raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
         if self._can_use_a5_decomposed(hidden_states):
             down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
             return a5_decomposed_hc_combine_and_mix(

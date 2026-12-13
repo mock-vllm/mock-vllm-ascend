@@ -19,7 +19,7 @@
   3. `_hc_silu_and_inj_1d_kernel`: persistent 1D-DMA kernel computing low-rank scaled SiLU and final injection weights in one launch.
   4. `F.linear(low, w_up)`: utilizes all 28 AIC cores on ND weights directly.
   5. `_hc_gate_mix_1d_kernel`: persistent 1D-DMA kernel reducing all `HC` streams (`BLOCK=512` for small decode `M <= 16`, `BLOCK=2048` for prefill `M > 16`).
-- **Supported modes**: 950PR&950DT Products (dispatched exclusively on `AscendDeviceType.A5`; Atlas A2 and Atlas A3 retain the existing `AscendTextGatedResidual` path).
+- **Supported modes**: 950PR&950DT Products (gated by `HardwareCapability.QWEN4EXP_HC_DECOMPOSED_TEXTGR`, enabled on `AscendDeviceType.A5`; Atlas A2 and Atlas A3 retain the existing `AscendTextGatedResidual` path).
 
 ## Parameters
 
@@ -42,8 +42,8 @@
 
 ## Constraints
 
-- Dispatched only when `get_ascend_device_type() == AscendDeviceType.A5`, `hidden_states.device.type == "npu"`, `hidden_states.ndim == 2`, `hidden_states.dtype in (bfloat16, float16)`, `hc_count` and `lowrank` are powers of two, and `hidden_size >= 512` is a power of two.
-- Runtime token count `M` and row strides are marked `do_not_specialize`; all four Triton glue ops are registered via `direct_register_custom_op` with fresh-output `fake_impl` hooks, ensuring zero serving recompilations across dynamic `M` and compatibility with both `FULL_DECODE_ONLY` and `FULL_AND_PIECEWISE` graph compilation.
+- Dispatched only when `get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_DECOMPOSED_TEXTGR)` (automatically disabled when `VLLM_BATCH_INVARIANT` is enabled), `hidden_states.device.type == "npu"`, `hidden_states.ndim == 2`, `hidden_states.dtype in (bfloat16, float16)`, `hc_count > 0` is a power of two, `512 <= hidden_size <= 4096` is a power of two, `0 < lowrank <= 1024` is a power of two, and `hidden_states.shape[-1] == hc_count * hidden_size`.
+- Runtime token count `M` and row strides are marked `do_not_specialize`; all four Triton glue ops are registered via `direct_register_custom_op(..., dispatch_key="PrivateUse1")` with fresh-output `fake_impl` hooks, ensuring zero serving recompilations across dynamic `M` and compatibility with both `FULL_DECODE_ONLY` and `FULL_AND_PIECEWISE` graph compilation.
 - Consumes existing ND linear weights directly without allocating private NZ weight copies or altering checkpoint/sleep reload invariants.
 
 ## Specialization and Compilation Analysis

@@ -22,18 +22,19 @@ def _make_stub_module(
     hc_count: int = 4,
     hidden_size: int = 2048,
     lowrank: int = 256,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> hc_fused_mod.AscendTextGatedResidual:
     hyper_hidden = hc_count * hidden_size
     down_out = lowrank + hc_count if use_combine else lowrank
-    down = torch.nn.Linear(hyper_hidden, down_out, bias=False, dtype=torch.bfloat16)
-    up = torch.nn.Linear(lowrank, hyper_hidden, bias=False, dtype=torch.bfloat16)
+    down = torch.nn.Linear(hyper_hidden, down_out, bias=False, dtype=dtype)
+    up = torch.nn.Linear(lowrank, hyper_hidden, bias=False, dtype=dtype)
 
     def fake_init(self, *_args, **_kwargs):
         torch.nn.Module.__init__(self)
         self.config = SimpleNamespace(hc_per_branch_norm=True, hc_lowrank=lowrank, rms_norm_eps=1e-6)
         self.hc_count, self.hc_lowrank, self.hidden_size, self.use_combine = hc_count, lowrank, hidden_size, use_combine
         self.pad_size = 0
-        self.hc_norm = torch.nn.RMSNorm(hyper_hidden, dtype=torch.bfloat16)
+        self.hc_norm = torch.nn.RMSNorm(hyper_hidden, dtype=dtype)
         setattr(self, "input_mix_weight_down_block_inject" if use_combine else "input_mix_weight_down", down)
         self.input_mix_weight_up = up
 
@@ -177,3 +178,69 @@ def test_fake_implementations_return_expected_shapes() -> None:
     assert low_no_inj.shape == (16, 256) and empty_inj.shape == (0, 4)
     gm_fake = hc_a5_mod._a5_gate_mix_fake(x_noncontig, x_noncontig, 4)
     assert gm_fake.shape == (16, 2048) and gm_fake.is_contiguous()
+
+
+def test_combine_and_mix_validates_input_and_prepared_gamma() -> None:
+    mod = _make_stub_module(use_combine=True)
+    mod._textgr_gamma = None
+    mod._cann_textgr_available = False
+    blk = torch.zeros((2, 2048), dtype=torch.bfloat16)
+    inj = torch.zeros((2, 4), dtype=torch.bfloat16)
+    super_cm = MagicMock(side_effect=AssertionError("super().combine_and_mix must not run"))
+    with patch.object(hc_fused_mod.AscendTextGatedResidual.__bases__[0], "combine_and_mix", super_cm):
+        with pytest.raises(ValueError, match=r"\[tokens, C\*H\]"):
+            mod.combine_and_mix(torch.zeros((1, 2, 8192), dtype=torch.bfloat16), blk, inj)
+        with pytest.raises(ValueError, match=r"\[tokens, C\*H\]"):
+            mod.combine_and_mix(torch.zeros((2, 4096), dtype=torch.bfloat16), blk, inj)
+        with pytest.raises(RuntimeError, match="Prepare HC weights"):
+            mod.combine_and_mix(torch.zeros((2, 8192), dtype=torch.bfloat16), blk, inj)
+
+
+def test_prepare_textgr_weights_disables_without_cann_on_unsupported_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _make_stub_module(use_combine=True, dtype=torch.float32)
+    mod._textgr_gamma = None
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
+    monkeypatch.setattr(hc_fused_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(hc_fused_mod, "supports_a5_decomposed_textgr", lambda: True)
+    mod.prepare_textgr_weights()
+    assert mod._cann_textgr_available is False
+    assert mod._textgr_enabled is False
+    assert mod._textgr_gamma is None
+
+
+def test_a5_decomposed_wrappers_reject_invalid_shapes() -> None:
+    x = torch.empty((4, 8192), dtype=torch.bfloat16)
+    gamma = torch.empty((8192,), dtype=torch.float32)
+    blk = torch.empty((4, 2048), dtype=torch.bfloat16)
+    inj = torch.empty((4, 4), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="2D"):
+        hc_a5_mod._a5_grouped_gemma_rmsnorm(x.unsqueeze(0), gamma, 1e-6, 4)
+    with pytest.raises(ValueError, match="power of two"):
+        hc_a5_mod._a5_grouped_gemma_rmsnorm(torch.empty((4, 6144), dtype=torch.bfloat16), gamma[:6144], 1e-6, 3)
+    with pytest.raises(ValueError, match="per-stream hidden size"):
+        hc_a5_mod._a5_grouped_gemma_rmsnorm(torch.empty((4, 1024), dtype=torch.bfloat16), gamma[:1024], 1e-6, 4)
+    with pytest.raises(ValueError, match="gamma"):
+        hc_a5_mod._a5_grouped_gemma_rmsnorm(x, gamma[:4096], 1e-6, 4)
+
+    with pytest.raises(ValueError, match="block_output"):
+        hc_a5_mod._a5_combine_final_norm(x, blk[:, :1024], inj, gamma, 1e-6, 4)
+    with pytest.raises(ValueError, match="prev_injection"):
+        hc_a5_mod._a5_combine_final_norm(x, blk, inj[:, :2], gamma, 1e-6, 4)
+    with pytest.raises(ValueError, match="gamma"):
+        hc_a5_mod._a5_combine_final_norm(x, blk, inj, gamma[:4096], 1e-6, 4)
+
+    with pytest.raises(ValueError, match="2D"):
+        hc_a5_mod._a5_silu_and_inj(torch.empty((1, 4, 260), dtype=torch.bfloat16), 256, 4, True)
+    with pytest.raises(ValueError, match="lowrank"):
+        hc_a5_mod._a5_silu_and_inj(torch.empty((4, 304), dtype=torch.bfloat16), 300, 4, True)
+    with pytest.raises(ValueError, match="down_out width"):
+        hc_a5_mod._a5_silu_and_inj(torch.empty((4, 256), dtype=torch.bfloat16), 256, 4, True)
+    with pytest.raises(ValueError, match="down_out width"):
+        hc_a5_mod._a5_silu_and_inj(torch.empty((4, 128), dtype=torch.bfloat16), 256, 4, False)
+
+    with pytest.raises(ValueError, match="gate shape"):
+        hc_a5_mod._a5_gate_mix(x, x[:, :4096], 4)
+    with pytest.raises(ValueError, match="per-stream hidden size"):
+        small = torch.empty((4, 1024), dtype=torch.bfloat16)
+        hc_a5_mod._a5_gate_mix(small, small, 4)

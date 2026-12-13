@@ -114,7 +114,16 @@ def test_a5_decomposed_hc_matches_cann_text_gated_residual(rows: int, use_combin
         )
         torch.testing.assert_close(got_mixed, cann_out[0].squeeze(0), atol=0.02, rtol=0.02)
         if use_combine:
+            assert got_inj is not None
             torch.testing.assert_close(got_inj, cann_out[1].squeeze(0), atol=0.02, rtol=0.02)
+
+        cann_cm_out = torch.ops.cann_ops_transformer.text_gated_residual(
+            ref_h.unsqueeze(0), w_down, w_up, w_gate=w_gate, channels=hc, gamma=gamma, eps=eps, need_backward=False
+        )
+        torch.testing.assert_close(got_cm_mixed, cann_cm_out[0].squeeze(0), atol=0.02, rtol=0.02)
+        if use_combine:
+            assert got_cm_inj is not None
+            torch.testing.assert_close(got_cm_inj, cann_cm_out[1].squeeze(0), atol=0.02, rtol=0.02)
 
 
 @pytest.mark.skipif(
@@ -173,6 +182,23 @@ def test_a5_decomposed_hc_npugraph_and_zero_serving_recompiles() -> None:
     assert torch.equal(out_m, ref_m)
     assert out_i is not None and ref_i is not None and torch.equal(out_i, ref_i)
 
+    # NPUGraph capture and replay for use_combine=False and prev_injection=None
+    w_down_only = w_down_merged[:r].contiguous()
+    ref_h_nc, ref_m_nc, ref_i_nc = a5_decomposed_hc_combine_and_mix(
+        xg, bg, None, w_down_only, w_up, gamma, r, hc, eps, False
+    )
+    assert ref_i_nc is None
+    g_nc = torch.npu.NPUGraph()
+    with torch.npu.graph(g_nc):
+        out_h_nc, out_m_nc, out_i_nc = a5_decomposed_hc_combine_and_mix(
+            xg, bg, None, w_down_only, w_up, gamma, r, hc, eps, False
+        )
+    g_nc.replay()
+    torch.npu.synchronize()
+    assert torch.equal(out_h_nc, ref_h_nc)
+    assert torch.equal(out_m_nc, ref_m_nc)
+    assert out_i_nc is None
+
     # Edge cases: empty rows (M=0), prev_injection=None (HAS_INJ=False), and
     # cross-tile parity between BLOCK=512 (M=16) and BLOCK=2048 (M=17).
     x0 = torch.empty((0, d), dtype=dtype, device=dev)
@@ -190,3 +216,41 @@ def test_a5_decomposed_hc_npugraph_and_zero_serving_recompiles() -> None:
     gm16 = torch.ops.vllm.qwen4_exp_a5_gate_mix(x17[:16], g17[:16], hc)
     gm17 = torch.ops.vllm.qwen4_exp_a5_gate_mix(x17, g17, hc)
     assert torch.equal(gm16, gm17[:16])
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() != AscendDeviceType.A5,
+    reason="Requires Atlas A5 (Ascend950PR)",
+)
+@pytest.mark.parametrize(("dtype", "h"), [(torch.float16, 2048), (torch.bfloat16, 4096)])
+def test_a5_decomposed_hc_fp16_and_max_hidden_ub_bound(dtype: torch.dtype, h: int) -> None:
+    dev = torch.device("npu:0")
+    torch.manual_seed(42)
+    rows, hc, r, eps = 32, 4, 256, 1e-6
+    d = hc * h
+
+    w_down = (torch.randn((r, d), dtype=dtype, device=dev) * 0.02).contiguous()
+    w_gate = (torch.randn((hc, d), dtype=dtype, device=dev) * 0.02).contiguous()
+    w_down_merged = torch.cat([w_down, w_gate], dim=0).contiguous()
+    w_up = (torch.randn((d, r), dtype=dtype, device=dev) * 0.02).contiguous()
+    gamma = (torch.randn((d,), dtype=torch.float32, device=dev) * 0.1).contiguous()
+    res = torch.randn((rows, d), dtype=dtype, device=dev)
+    blk = torch.randn((rows, h), dtype=dtype, device=dev)
+    prev_inj = torch.randn((rows, hc), dtype=dtype, device=dev)
+
+    ref_mixed, ref_inj = _ref_text_gated_residual(res, w_down, w_up, w_gate, gamma, hc, eps)
+    _, got_mixed, got_inj = a5_decomposed_hc_mix(res, w_down_merged, w_up, gamma, r, hc, eps, True)
+    ref_h = combine_final(res, blk, prev_inj, hc)
+    ref_cm_mixed, ref_cm_inj = _ref_text_gated_residual(ref_h, w_down, w_up, w_gate, gamma, hc, eps)
+    got_h, got_cm_mixed, got_cm_inj = a5_decomposed_hc_combine_and_mix(
+        res, blk, prev_inj, w_down_merged, w_up, gamma, r, hc, eps, True
+    )
+    torch.npu.synchronize()
+
+    assert got_inj is not None and ref_inj is not None
+    assert got_cm_inj is not None and ref_cm_inj is not None
+    torch.testing.assert_close(got_mixed, ref_mixed, atol=0.02, rtol=0.02)
+    torch.testing.assert_close(got_inj, ref_inj, atol=0.02, rtol=0.02)
+    assert torch.equal(got_h, ref_h)
+    torch.testing.assert_close(got_cm_mixed, ref_cm_mixed, atol=0.02, rtol=0.02)
+    torch.testing.assert_close(got_cm_inj, ref_cm_inj, atol=0.02, rtol=0.02)
