@@ -11,12 +11,17 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import GroupCoordinator, Handle, get_tp_group
-from vllm.distributed.pp_transport import AsyncIntermediateTensors, PPTransport
+from vllm.distributed.pp_transport import PPTransport
 from vllm.forward_context import get_forward_context
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.utils import enable_sp, should_reuse_topk
+from vllm_ascend.utils import enable_sp, should_reuse_topk, vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
+else:
+    from vllm.distributed.pp_transport import AsyncIntermediateTensors
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -472,3 +477,9 @@ class HcclTransport(PPTransport):
         tensors, handles, postprocess = pp_group.irecv_tensor_dict(all_gather_group=all_gather_group)
         assert tensors is not None
         return AsyncIntermediateTensors(tensors, comm_handles=handles, comm_postprocess=postprocess)
+
+
+def create_pp_transport(vllm_config: VllmConfig) -> PPTransport | None:
+    if vllm_config.parallel_config.pipeline_parallel_size == 1:
+        return None
+    return HcclTransport(vllm_config)

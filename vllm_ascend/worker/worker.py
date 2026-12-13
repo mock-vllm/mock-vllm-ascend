@@ -134,7 +134,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
-from vllm_ascend.worker.v2.pp_transport import HcclTransport
+from vllm_ascend.worker.v2.pp_transport import create_pp_transport
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -1066,8 +1066,7 @@ class NPUWorker(GPUWorker):
         with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
 
-        if self.parallel_config.pipeline_parallel_size > 1:
-            self._pp_transport = HcclTransport(self.vllm_config)
+        self._pp_transport = create_pp_transport(self.vllm_config)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

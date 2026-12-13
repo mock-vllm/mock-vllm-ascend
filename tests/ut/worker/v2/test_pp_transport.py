@@ -131,6 +131,16 @@ def test_kimi_k3_dspark_pp_support_stays_scoped(config):
 
 
 class TestHcclTransport(unittest.TestCase):
+    def test_factory(self):
+        for size in (1, 2):
+            with self.subTest(pp_size=size):
+                config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=size))
+                transport = pp_transport.create_pp_transport(config)
+                if size == 1:
+                    self.assertIsNone(transport)
+                else:
+                    self.assertIsInstance(transport, HcclTransport)
+
     def test_worker_execution_order(self):
         source = Path(__file__).resolve().parents[4] / "vllm_ascend/worker/worker.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
