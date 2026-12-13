@@ -22,6 +22,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc_a5_decomposed import (
     a5_decomposed_hc_mix,
     can_use_a5_decomposed_textgr,
     supports_a5_decomposed_textgr,
+    supports_a5_decomposed_textgr_dims,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -88,7 +89,15 @@ class AscendTextGatedResidual(GatedResidual):
             self._cann_textgr_available = True
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
             self._cann_textgr_available = False
-            if not (HAS_TRITON and supports_a5_decomposed_textgr()):
+            if not (
+                HAS_TRITON
+                and supports_a5_decomposed_textgr()
+                and supports_a5_decomposed_textgr_dims(
+                    self.hc_count,
+                    self.hidden_size,
+                    self.config.hc_lowrank,
+                )
+            ):
                 self._textgr_enabled = False
                 logger.warning_once(
                     "CANN TextGatedResidual is unavailable; falling back to the upstream HC implementation: %s",
@@ -178,6 +187,8 @@ class AscendTextGatedResidual(GatedResidual):
 
     def combine(self, hidden_states, block_output, injection):
         if not getattr(self, "_textgr_enabled", True):
+            return super().combine(hidden_states, block_output, injection)
+        if not getattr(self, "_cann_textgr_available", True) and not self._can_use_a5_decomposed(hidden_states):
             return super().combine(hidden_states, block_output, injection)
         return combine_final(hidden_states, block_output, injection, self.hc_count)
 

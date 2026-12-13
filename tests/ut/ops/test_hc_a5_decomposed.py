@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -15,22 +16,30 @@ import vllm_ascend.ops.triton.qwen4_exp.hc_a5_decomposed as hc_a5_mod
 from vllm_ascend.device.hardware_profile import HardwareCapability
 
 
-def _make_stub_module(use_combine: bool = True) -> hc_fused_mod.AscendTextGatedResidual:
-    down = torch.nn.Linear(8192, 272 if use_combine else 256, bias=False, dtype=torch.bfloat16)
-    up = torch.nn.Linear(256, 8192, bias=False, dtype=torch.bfloat16)
+def _make_stub_module(
+    use_combine: bool = True,
+    *,
+    hc_count: int = 4,
+    hidden_size: int = 2048,
+    lowrank: int = 256,
+) -> hc_fused_mod.AscendTextGatedResidual:
+    hyper_hidden = hc_count * hidden_size
+    down_out = lowrank + hc_count if use_combine else lowrank
+    down = torch.nn.Linear(hyper_hidden, down_out, bias=False, dtype=torch.bfloat16)
+    up = torch.nn.Linear(lowrank, hyper_hidden, bias=False, dtype=torch.bfloat16)
 
     def fake_init(self, *_args, **_kwargs):
         torch.nn.Module.__init__(self)
-        self.config = SimpleNamespace(hc_per_branch_norm=True, hc_lowrank=256, rms_norm_eps=1e-6)
-        self.hc_count, self.hc_lowrank, self.hidden_size, self.use_combine = 4, 256, 2048, use_combine
+        self.config = SimpleNamespace(hc_per_branch_norm=True, hc_lowrank=lowrank, rms_norm_eps=1e-6)
+        self.hc_count, self.hc_lowrank, self.hidden_size, self.use_combine = hc_count, lowrank, hidden_size, use_combine
         self.pad_size = 0
-        self.hc_norm = torch.nn.RMSNorm(8192, dtype=torch.bfloat16)
+        self.hc_norm = torch.nn.RMSNorm(hyper_hidden, dtype=torch.bfloat16)
         setattr(self, "input_mix_weight_down_block_inject" if use_combine else "input_mix_weight_down", down)
         self.input_mix_weight_up = up
 
     with patch.object(hc_fused_mod.AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
         mod = hc_fused_mod.AscendTextGatedResidual()
-    mod._textgr_gamma = torch.ones(8192, dtype=torch.float32)
+    mod._textgr_gamma = torch.ones(hyper_hidden, dtype=torch.float32)
     return mod
 
 
@@ -58,12 +67,72 @@ def test_can_use_a5_decomposed_textgr_guards(monkeypatch: pytest.MonkeyPatch) ->
 def test_prepare_textgr_weights_initializes_gamma_without_cann_package(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _make_stub_module(use_combine=True)
     mod._textgr_gamma = None
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
     monkeypatch.setattr(hc_fused_mod, "HAS_TRITON", True)
     monkeypatch.setattr(hc_fused_mod, "supports_a5_decomposed_textgr", lambda: True)
     mod.prepare_textgr_weights()
     assert mod._textgr_enabled is True
     assert mod._cann_textgr_available is False
     assert mod._textgr_gamma is not None and mod._textgr_gamma.dtype == torch.float32
+
+
+def test_prepare_textgr_weights_disables_without_cann_on_unsupported_dims(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _make_stub_module(use_combine=True, hc_count=4, hidden_size=2560, lowrank=320)
+    mod._textgr_gamma = None
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
+    monkeypatch.setattr(hc_fused_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(hc_fused_mod, "supports_a5_decomposed_textgr", lambda: True)
+    mod.prepare_textgr_weights()
+    assert mod._cann_textgr_available is False
+    assert mod._textgr_enabled is False
+    assert mod._textgr_gamma is None
+
+    x = torch.zeros((2, 10240), dtype=torch.bfloat16)
+    blk = torch.ones((2, 2560), dtype=torch.bfloat16)
+    # Zero logits distinguish upstream 2 * sigmoid(0) = 1.0 from combine_final straight multiply (0.0).
+    inj = torch.zeros((2, 4), dtype=torch.bfloat16)
+    expected = torch.ones_like(x)
+
+    def fake_super_combine(_self, residual, block_output, injection_logits):
+        scale = 2.0 * torch.sigmoid(injection_logits.float() / _self.hc_count)
+        res_grouped = residual.float().unflatten(-1, (_self.hc_count, _self.hidden_size))
+        updated = res_grouped + block_output.float().unsqueeze(-2) * scale.unsqueeze(-1)
+        return updated.flatten(-2).to(residual.dtype)
+
+    no_combine_final = MagicMock(side_effect=AssertionError("combine_final must not run"))
+    monkeypatch.setattr(hc_fused_mod, "combine_final", no_combine_final)
+    with patch.object(hc_fused_mod.AscendTextGatedResidual.__bases__[0], "combine", fake_super_combine):
+        out = mod.combine(x, blk, inj)
+    torch.testing.assert_close(out, expected)
+
+
+def test_combine_falls_back_to_super_without_cann_when_a5_decomposed_ineligible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _make_stub_module(use_combine=True)
+    mod._textgr_gamma = None
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", None)
+    monkeypatch.setattr(hc_fused_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(hc_fused_mod, "supports_a5_decomposed_textgr", lambda: True)
+    mod.prepare_textgr_weights()
+    assert mod._textgr_enabled is True and mod._cann_textgr_available is False
+
+    # CPU tensor fails _can_use_a5_decomposed at runtime, so mix() and combine() must both use super().
+    x = torch.zeros((2, 8192), dtype=torch.bfloat16)
+    blk = torch.ones((2, 2048), dtype=torch.bfloat16)
+    inj = torch.zeros((2, 4), dtype=torch.bfloat16)
+    super_mix = MagicMock(return_value=(x, blk, inj))
+    super_combine = MagicMock(return_value=torch.ones_like(x))
+    no_combine_final = MagicMock(side_effect=AssertionError("combine_final must not run"))
+    monkeypatch.setattr(hc_fused_mod, "combine_final", no_combine_final)
+    with (
+        patch.object(hc_fused_mod.AscendTextGatedResidual.__bases__[0], "mix", super_mix),
+        patch.object(hc_fused_mod.AscendTextGatedResidual.__bases__[0], "combine", super_combine),
+    ):
+        assert mod.mix(x) == (x, blk, inj)
+        assert torch.equal(mod.combine(x, blk, inj), torch.ones_like(x))
+    super_mix.assert_called_once()
+    super_combine.assert_called_once()
 
 
 @pytest.mark.parametrize("use_combine", [True, False])

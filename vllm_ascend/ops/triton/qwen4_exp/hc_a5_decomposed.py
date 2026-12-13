@@ -43,6 +43,22 @@ def supports_a5_decomposed_textgr() -> bool:
     )
 
 
+def supports_a5_decomposed_textgr_dims(
+    hc_count: int,
+    hidden_size: int,
+    lowrank: int,
+) -> bool:
+    """Return True when static HC dimensions satisfy A5 decomposed kernel bounds."""
+    return (
+        hc_count > 0
+        and _is_power_of_two(hc_count)
+        and _MIN_HIDDEN_SIZE <= hidden_size <= _MAX_HIDDEN_SIZE
+        and _is_power_of_two(hidden_size)
+        and 0 < lowrank <= _MAX_LOWRANK
+        and _is_power_of_two(lowrank)
+    )
+
+
 def can_use_a5_decomposed_textgr(
     hidden_states: torch.Tensor,
     hc_count: int,
@@ -52,15 +68,10 @@ def can_use_a5_decomposed_textgr(
     """Return True when the A5 full-core decomposed TextGR path is eligible."""
     return (
         supports_a5_decomposed_textgr()
+        and supports_a5_decomposed_textgr_dims(hc_count, hidden_size, lowrank)
         and hidden_states.device.type == "npu"
         and hidden_states.ndim == 2
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
-        and hc_count > 0
-        and _is_power_of_two(hc_count)
-        and _MIN_HIDDEN_SIZE <= hidden_size <= _MAX_HIDDEN_SIZE
-        and _is_power_of_two(hidden_size)
-        and 0 < lowrank <= _MAX_LOWRANK
-        and _is_power_of_two(lowrank)
         and hidden_states.shape[-1] == hc_count * hidden_size
     )
 
