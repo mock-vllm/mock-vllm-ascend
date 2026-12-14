@@ -390,6 +390,13 @@ def test_add_lora_logits_uses_sampler_indices() -> None:
     wrapper.bgmv_expand.assert_called_once()
 
 
+def test_add_lora_logits_rejects_oversized_b() -> None:
+    wrapper = _make_wrapper()
+    with pytest.raises(ValueError, match="wider than the logits"):
+        wrapper.add_lora_logits(torch.zeros(2, 16), torch.ones(2, 32), torch.ones(2, 8, 32), torch.ones(2, 17, 8), 1.0)
+    wrapper.bgmv_shrink.assert_not_called()
+
+
 def test_punica_wrapper_is_collected_from_global_registry() -> None:
     with (
         patch(
