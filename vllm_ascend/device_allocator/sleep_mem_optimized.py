@@ -122,7 +122,15 @@ class AclGraphSleepWakeupManager:
     def sleep(self) -> None:
         self.clear_all_attention_workspaces()
         self.reset_all_graph_params()
-        self.reset_model_runner_graph_manager(self._model_runner_getter())
+        model_runner = self._model_runner_getter()
+        self.reset_model_runner_graph_manager(model_runner)
+        # Wake-up recaptures the draft graphs too. Each manager owns a separate
+        # cache, so clearing the target alone leaves stale batch descriptors.
+        speculator = getattr(model_runner, "speculator", None)
+        for name in ("prefill_cudagraph_manager", "decode_cudagraph_manager"):
+            manager = getattr(speculator, name, None)
+            if manager is not None:
+                manager.release_graphs()
 
     def wakeup(self, tags: list[str] | None = None) -> None:
         if tags is not None and "kv_cache" not in tags:

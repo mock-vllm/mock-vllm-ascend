@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+
 from vllm_ascend.device_allocator.sleep_mem_optimized import (
     AclGraphSleepWakeupManager,
     HcclSleepWakeupManager,
@@ -55,6 +57,30 @@ def test_acl_graph_reset_graph_params_clears_list_values_only():
     assert params.extra_handles == {1: []}
     assert params.workspaces == {1: workspace}
     assert params.metadata == {1: ("keep",)}
+
+
+def test_acl_graph_sleep_releases_target_and_draft_graphs_before_recapture():
+    def graph_manager():
+        manager = CudaGraphManager.__new__(CudaGraphManager)
+        manager.graphs = {}
+        manager.breakable_cg_runner = None
+        return manager
+
+    target, prefill, decode = graph_manager(), graph_manager(), graph_manager()
+    runner = SimpleNamespace(
+        cudagraph_manager=target,
+        speculator=SimpleNamespace(prefill_cudagraph_manager=prefill, decode_cudagraph_manager=decode),
+    )
+    manager = AclGraphSleepWakeupManager(MagicMock(), lambda: runner)
+    for _ in range(2):
+        for graph in (target, prefill, decode):
+            graph.graphs[(64, 128)] = object()
+            graph._graphs_captured = True
+        with patch.object(manager, "clear_all_attention_workspaces"), patch.object(manager, "reset_all_graph_params"):
+            manager.sleep()
+        for graph in (target, prefill, decode):
+            assert not graph.graphs
+            assert not graph._graphs_captured
 
 
 def test_acl_graph_wakeup_waits_for_kv_cache_tag():

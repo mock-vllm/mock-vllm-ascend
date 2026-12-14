@@ -1,0 +1,6 @@
+pr: 26036
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a wake-up failure that could leave requests hanging after sleep
+      when MTP used graph execution with `rl_config.sleep_mode_extra_cleanup` enabled.
