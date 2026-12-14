@@ -47,7 +47,10 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     validate_expert_checkpoint_layout,
     validate_expert_reload_methods,
 )
-from vllm_ascend.worker.sentinel.graph_recovery import recover_acl_graphs, validate_hbm_recovery
+from vllm_ascend.worker.sentinel.graph_recovery import (
+    recover_acl_graphs,
+    validate_graph_recovery,
+)
 from vllm_ascend.worker.sentinel.uce_fault import (
     HbmUceNonKvFault,
     classify_uce_after_stop,
@@ -181,7 +184,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             preparation = self._agree_retry_and_release_transfers(ft_request)
             if isinstance(preparation, WorkerRecoveryResult):
                 return preparation
-            hbm_detected, local_kv_uce, transfer_state = preparation
+            local_kv_uce, transfer_state = preparation
         self._requires_restart = True
         self.reset_device()
         super().retry(ft_request)
@@ -190,7 +193,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             torch.npu.synchronize()
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if is_retry:
-            self._restore_after_retry(ft_request.request_id, hbm_detected, transfer_state)
+            self._restore_after_retry(ft_request.request_id, transfer_state)
         self._requires_restart = False
         self.fault_info = None
         self.worker_faulted = False
@@ -229,8 +232,6 @@ class WorkerSentinel(GPUWorkerSentinel):
             if torch_npu.npu.stop_device(self.device.index) != 0:
                 raise RuntimeError("Failed to stop device tasks before UCE classification")
             local_kv_uce = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
-            if local_kv_uce:
-                validate_hbm_recovery(self.worker, params.get("dead_dp_ranks", ()))
             report = json.dumps((local_kv_uce, bool(params.get("abort"))))
         except HbmUceNonKvFault:
             report = "non_kv"
@@ -250,8 +251,24 @@ class WorkerSentinel(GPUWorkerSentinel):
             return self._repair_non_kv_fault(store, dp_rank, local_size, rank_key, members, timeout)
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
+        support_store = torch.distributed.PrefixStore("graph_support/", store)
+        try:
+            validate_graph_recovery(self.worker, params.get("dead_dp_ranks", ()))
+        except Exception as exc:
+            support_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
+            raise
+        support = _agree_retry(
+            support_store,
+            rank_key,
+            members,
+            "[false,false]",
+            timeout,
+            timeout_message="Timed out waiting for graph recovery support checks",
+        )
+        if support != b"normal":
+            raise RuntimeError(f"Retry graph recovery rejected: {support.decode()}")
         transfer_state = self._prepare_retry_transfers(store, rank_key, members, timeout, decision == b"kv")
-        return decision == b"kv", local_kv_uce, transfer_state
+        return local_kv_uce, transfer_state
 
     def _repair_non_kv_fault(self, store, dp_rank, local_size, rank_key, members, timeout):
         """Repair devices before exiting every worker of a non-KV-faulted DP."""
@@ -301,12 +318,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         regions = mooncake_recovery.release_kv_transfer_resources(connectors, timeout)
         return connectors, regions
 
-    def _restore_after_retry(self, request_id: str, hbm_detected: bool, transfer_state) -> None:
-        """Restore transfers before HBM graph capture can issue dummy forwards."""
+    def _restore_after_retry(self, request_id: str, transfer_state) -> None:
+        """Restore transfers before MC2/ACL graph recovery can issue dummy forwards."""
         mooncake_recovery.restore_kv_transfer_resources(self.worker.model_runner, *transfer_state)
-        # All participants use the agreed decision to preserve MC2 collective order.
-        if hbm_detected:
-            recover_acl_graphs(self.worker, request_id)
+        # Rebuild MC2 and recapture ACL graphs for all retries until MC2 registers a recovery callback.
+        recover_acl_graphs(self.worker, request_id)
 
     def _clean_worker_state(self):
         """Reset device metadata and delegate remaining worker cleanup to the existing FT implementation."""

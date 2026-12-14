@@ -39,7 +39,12 @@ def recovery():
     events: list[str | tuple[str, int]] = []
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/graph_recovery.py",
-        ["recover_acl_graphs", "_recover_v2_graphs", "validate_hbm_recovery"],
+        [
+            "recover_acl_graphs",
+            "_recover_v2_graphs",
+            "validate_graph_recovery",
+            "_iter_speculator_graph_managers",
+        ],
         torch=NS(inference_mode=lambda: lambda fn: fn, npu=NS(synchronize=lambda: events.append("sync"))),
         CUDAGraphMode=MODES,
         logger=Mock(),
@@ -130,6 +135,7 @@ def retry_worker():
         mooncake_recovery=NS(restore_kv_transfer_resources=Mock(side_effect=lambda *_: events.append("transfers"))),
         logger=Mock(),
         use_cann_megamoe=lambda _: False,
+        get_dp_group=lambda: NS(dead_dp_ranks=set()),
         recover_acl_graphs=Mock(side_effect=lambda *_: events.append("graphs")),
     )
     sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
@@ -139,7 +145,7 @@ def retry_worker():
 
     def prepare(_):
         events.append("prepare")
-        return True, True, ([object()], [])
+        return True, ([object()], [])
 
     sentinel._agree_retry_and_release_transfers = Mock(side_effect=prepare)
     sentinel._release_kv_transfer_resources = Mock()
@@ -153,7 +159,7 @@ def test_recovery_stage_order(retry_worker, mode):
 
     def prepare(_):
         events.append("prepare")
-        return mode in ("hbm", "peer_hbm"), mode == "hbm", ([object()], [])
+        return mode == "hbm", ([object()], [])
 
     sentinel._agree_retry_and_release_transfers.side_effect = prepare
     result = sentinel.retry(NS(instruction="scale_down" if mode == "scale_down" else "retry", request_id="round"))
@@ -163,9 +169,7 @@ def test_recovery_stage_order(retry_worker, mode):
         else WorkerRecoveryResult(reset_prefix_cache=mode == "hbm", kv_transfer_recovered=True)
     )
     assert events == (
-        ["reset", "groups"]
-        if mode == "scale_down"
-        else ["prepare", "reset", "groups", "transfers"] + (["graphs"] if mode in ("hbm", "peer_hbm") else [])
+        ["reset", "groups"] if mode == "scale_down" else ["prepare", "reset", "groups", "transfers", "graphs"]
     )
     if mode == "scale_down":
         sentinel._agree_retry_and_release_transfers.assert_not_called()
@@ -196,30 +200,46 @@ def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
     assert events == before
 
 
-@pytest.mark.parametrize("decision", ["normal", "kv", "non_kv", "peer_non_kv", "stop_failed", "unsupported"])
+@pytest.mark.parametrize(
+    "decision",
+    [
+        "normal",
+        "kv",
+        "non_kv",
+        "peer_non_kv",
+        "stop_failed",
+        "unsupported_normal",
+        "unsupported_kv",
+        "peer_unsupported",
+    ],
+)
 def test_retry_classification_controls_teardown(retry_worker, decision):
-    sentinel, ns, _ = retry_worker
+    sentinel, ns, events = retry_worker
+    non_kv = decision in ("non_kv", "peer_non_kv")
+    local_kv = decision in ("kv", "peer_non_kv", "unsupported_kv")
+    classification = b"non_kv" if non_kv else b"kv" if local_kv else b"normal"
     ns.update(
         torch=NS(distributed=Mock(), npu=Mock()),
         torch_npu=NS(npu=Mock()),
         NPUPlatform=Mock(),
         timedelta=timedelta,
         json=json,
-        _agree_retry=Mock(return_value=b"non_kv" if decision == "peer_non_kv" else decision.encode()),
-        HbmUceUnrecoverableFault=RuntimeError,
+        _agree_retry=Mock(
+            side_effect=[classification, b"unsupported" if decision == "peer_unsupported" else b"normal"]
+        ),
         HbmUceNonKvFault=type("NonKv", (RuntimeError,), {}),
-        classify_uce_after_stop=Mock(return_value=decision in ("kv", "unsupported")),
-        validate_hbm_recovery=Mock(),
+        classify_uce_after_stop=Mock(return_value=local_kv),
+        validate_graph_recovery=Mock(
+            side_effect=RuntimeError("unsupported graph") if non_kv or decision.startswith("unsupported") else None
+        ),
     )
     sentinel.worker.parallel_config = NS(world_size=2, fault_tolerance_config=NS(engine_recovery_timeout_sec=60))
     sentinel.worker.model_runner = NS(kv_caches=[])
     sentinel.device = NS(index=0)
-    sentinel._prepare_retry_transfers = Mock()
+    sentinel._prepare_retry_transfers = Mock(side_effect=lambda *args: events.append("teardown"))
     ns["torch_npu"].npu.stop_device.return_value = int(decision == "stop_failed")
-    if decision == "unsupported":
-        ns["validate_hbm_recovery"].side_effect = RuntimeError("unsupported graph")
     ns["torch"].distributed.PrefixStore.return_value.multi_get.return_value = (
-        [b"non_kv", b"[false,true]"] if decision == "non_kv" else [b"[false,true]"] * 2
+        [b"non_kv", b"[false,true]"] if decision == "non_kv" else [b"[true,true]"] * 2
     )
     if decision == "non_kv":
         ns["classify_uce_after_stop"].side_effect = ns["HbmUceNonKvFault"]()
@@ -232,31 +252,27 @@ def test_retry_classification_controls_teardown(retry_worker, decision):
             dp_master_ip="127.0.0.1",
             recovery_store_port=1234,
             abort=True,
+            dead_dp_ranks=[1],
         ),
     )
     prepare = type(sentinel)._agree_retry_and_release_transfers
     if decision in ("normal", "kv"):
-        assert prepare(sentinel, request) == (
-            decision == "kv",
-            decision == "kv",
-            sentinel._prepare_retry_transfers.return_value,
-        )
-        assert sentinel._prepare_retry_transfers.call_args.args[-1] is (decision == "kv")
+        assert prepare(sentinel, request) == (local_kv, None)
+        assert sentinel._prepare_retry_transfers.call_args.args[-1] is local_kv
+        ns["validate_graph_recovery"].assert_called_once_with(sentinel.worker, [1])
+        assert ns["_agree_retry"].call_count == 2
     elif decision == "peer_non_kv":
         result = prepare(sentinel, request)
-        assert result.error and not result.reset_prefix_cache
-        assert not result.kv_transfer_recovered and not sentinel._requires_restart
-        sentinel._prepare_retry_transfers.assert_not_called()
+        assert result.error and result.reset_prefix_cache and not result.kv_transfer_recovered
+        assert not sentinel._requires_restart
     else:
         with pytest.raises(SystemExit if decision == "non_kv" else RuntimeError):
             prepare(sentinel, request)
+    if decision not in ("normal", "kv"):
         sentinel._prepare_retry_transfers.assert_not_called()
-        if decision in ("stop_failed", "unsupported"):
-            ns["_agree_retry"].assert_not_called()
-            ns["torch"].distributed.PrefixStore.return_value.compare_set.assert_called_once()
-        else:
-            assert sentinel._requires_restart is (decision == "non_kv")
-    assert sentinel.reset_device.call_count == int(decision in ("non_kv", "peer_non_kv"))
+    if non_kv or decision == "stop_failed":
+        ns["validate_graph_recovery"].assert_not_called()
+    assert sentinel.reset_device.call_count == int(non_kv)
     assert ns["classify_uce_after_stop"].call_count == int(decision != "stop_failed")
 
 
@@ -294,21 +310,69 @@ def test_rejected_prepare_does_not_lock_out_next_command(retry_worker, instructi
     with pytest.raises(RuntimeError, match="abort required"):
         sentinel.retry(NS(instruction="retry", request_id="first"))
     assert not sentinel._requires_restart
-    sentinel._agree_retry_and_release_transfers.side_effect = lambda _: (True, True, ([], []))
+    sentinel._agree_retry_and_release_transfers.side_effect = lambda _: (True, ([], []))
     sentinel.retry(NS(instruction=instruction, request_id="second"))
     assert not sentinel._requires_restart
 
 
-@pytest.mark.parametrize("unsupported", ["encoder", "scaled_down"])
-def test_unsupported_graph_recovery_rejected_before_teardown(recovery, unsupported):
+def test_scaled_down_recovery_rejected_before_teardown(recovery):
     ns, worker, events = recovery
-    if unsupported == "encoder":
-        worker.model_runner.model_state = NS(supports_mm_inputs=True, encoder_runner=NS(has_cudagraph=lambda: True))
-    else:
-        ns["get_dp_group"] = lambda: NS(dead_dp_ranks={1})
-    with pytest.raises(RuntimeError):
+    ns["get_dp_group"] = lambda: NS(dead_dp_ranks={1})
+    with pytest.raises(RuntimeError, match="scale-down"):
         ns["recover_acl_graphs"](worker, "round")
     assert events == []
+
+
+@pytest.mark.parametrize("mode", [MODES.NONE, MODES.FULL])
+def test_encoder_recovery_rejected_before_teardown(recovery, mode):
+    ns, worker, events = recovery
+    worker.model_runner.compilation_config.cudagraph_mode = mode
+    worker.model_runner.model_state = NS(supports_mm_inputs=True, encoder_runner=NS(has_cudagraph=lambda: True))
+    with pytest.raises(RuntimeError, match="does not support encoder graphs"):
+        ns["recover_acl_graphs"](worker, "round")
+    assert events == []
+
+
+def test_recapture_releases_and_renews_speculator_draft_graphs(recovery):
+    ns, worker, events = recovery
+    runner = worker.model_runner
+    old_pool = object()
+    new_pool = object()
+    draft_gm = NS(
+        pool=old_pool,
+        hidden_states=object(),
+        aux_hidden_states=[object()],
+        intermediate_tensors=object(),
+        release_graphs=Mock(side_effect=lambda: events.append("release_draft_graphs")),
+    )
+    runner.speculator = NS(query_cudagraph_manager=draft_gm)
+
+    pool_ns = load_definitions(
+        "vllm_ascend/worker/sentinel/graph_recovery.py",
+        ["_renew_graph_pool", "_iter_speculator_graph_managers"],
+        current_platform=NS(
+            reset_global_graph_pool=Mock(side_effect=lambda: events.append("reset_pool")),
+            get_global_graph_pool=Mock(return_value=new_pool),
+        ),
+        acl_graph=NS(_acl_graph_wrappers=[]),
+        BreakableACLGraphWrapper=NS(_all_instances=[]),
+    )
+    ns["_renew_graph_pool"] = pool_ns["_renew_graph_pool"]
+
+    ns["recover_acl_graphs"](worker, "round")
+
+    draft_gm.release_graphs.assert_called_once()
+    assert (
+        events.index("release_draft_graphs")
+        < events.index("mc2")
+        < events.index("reset_pool")
+        < events.index("capture")
+    )
+    assert draft_gm.pool is new_pool
+    assert runner.cudagraph_manager.pool is new_pool
+    assert draft_gm.hidden_states is None
+    assert draft_gm.aux_hidden_states == []
+    assert draft_gm.intermediate_tensors is None
 
 
 def test_graph_recovery_module_imports_with_current_vllm(monkeypatch):
