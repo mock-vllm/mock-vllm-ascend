@@ -1587,7 +1587,13 @@ upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+# The upstream Triton metadata kernel guards CUDA PDL intrinsics behind
+# ``if launch_pdl:`` (which evaluates to False on Ascend), so Ascend can use
+# the Triton builder when Triton is available and fall back to Torch otherwise.
+if getattr(qsa_indexer, "HAS_TRITON", False) and hasattr(qsa_indexer, "build_qsa_metadata_triton"):
+    qsa_indexer.build_qsa_metadata = qsa_indexer.build_qsa_metadata_triton
+else:
+    qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
