@@ -1334,7 +1334,8 @@ class BaseKVPoolWorker(ABC):
         if coordinator.enable_partial_hash_hits:
             # Query hash keys, then let Core's cache managers arbitrate a joint
             # recoverable boundary. IO later restores the containing pages.
-            keys, candidates, variant_counts = [], [], []
+            keys: list[str] = []
+            candidates, variant_counts = [], []
             hashes = block_hashes[: token_len // self.hash_block_size]
             for group in coordinator.cacheable_group_ids:
                 if include_all_ranks and self._paired_cp:
