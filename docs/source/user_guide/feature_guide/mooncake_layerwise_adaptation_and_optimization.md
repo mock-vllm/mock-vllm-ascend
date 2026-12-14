@@ -181,11 +181,10 @@ and circular-buffer groups require DCP to be disabled. The smallest cacheable
 block size must divide all others. Leave `--prefix-match-unit` unset with DCP.
 GQA/MQA models do not support DCP.
 
-Instances reading the same layerwise objects must match the writer's topology
-and PP partition. For P/D deployments sharing Store objects, set the peer's
-`prefill_dcp_size` / `decode_dcp_size` and `prefill_pcp_size` /
-`decode_pcp_size` in the Store connector configuration. When only Prefill
-uses the layerwise pool, a separate P/D connector handles transfer to Decode.
+In P/D disaggregation, when both sides share layerwise Store objects, both
+sides must use the same DCP size. Set `prefill_dcp_size` / `decode_dcp_size`
+in `kv_connector_extra_config` so the worker can verify it. See the
+[hybrid guide](mooncake_hybrid_attention.md#decode-context-parallelism-dcp).
 
 ### Use Cached Prefixes
 
@@ -223,10 +222,6 @@ When using `MultiConnector`, place them under the Store connector entry.
 | `use_layerwise` | bool | `false` | Set to `true` to enable layerwise save and load. |
 | `load_async` | bool | `false` | Keep `false` for layerwise loading. Future-layer prefetch is managed by the layerwise transfer pipeline. |
 | `layerwise_prefetch_layers` | int | `2` | Positive prefetch distance in layers. Larger values submit loads earlier. |
-| `prefill_pcp_size` | Positive int | Local PCP size | Producer PCP size for the consumer's Store topology check. |
-| `decode_pcp_size` | Positive int | Local PCP size | Consumer PCP size for the producer's Store topology check. |
-| `prefill_dcp_size` | Positive int | Local DCP size | Producer DCP size for the consumer's Store topology check. |
-| `decode_dcp_size` | Positive int | Local DCP size | Consumer DCP size for the producer's Store topology check. |
 
 Mooncake layerwise range transfers submit all active keys and their complete
 segments in one call per cache group. Remove `layerwise_max_transfer_blocks`
@@ -240,6 +235,12 @@ For roles, placement, tenancy, and other pool options, see
 
 - Start with the default prefetch distance of `2`. Increase it if layers wait
   for remote loads; reduce it if early transfers contend with other communication.
+- Tune the Mooncake Store read lease for your workload. A large
+  `--max-num-batched-tokens` can make a prefill step take longer, so the lease
+  may expire before all layerwise KV block reads finish. If reads fail due to
+  lease expiry, increase `mooncake_master`'s `--default_kv_lease_ttl` (in
+  milliseconds) to cover the time from opening the read session to the last
+  layerwise read. Verify the setting under representative load.
 - Evaluate time to first token and throughput with representative prompt lengths
   and prefix hit rates. Benefits depend on how much transfer the attention
   computation can hide and on contention with HCCL or expert-parallel traffic.
