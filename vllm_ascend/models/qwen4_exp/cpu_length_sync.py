@@ -7,6 +7,7 @@ The runner skips both the exact-count D2H producer and its synchronized
 consumer; rejection-corrected positions and execution lengths stay on device.
 """
 
+import sys
 from typing import Any
 
 
@@ -47,15 +48,10 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
         state = runner.model_state
-        if (
-            type(state) is not AscendQwen4ExpModelState
-            or type(runner.speculator) is not AscendMTPSpeculator
-            or runner.model_config.architecture
-            not in (
-                "Qwen4ExpForCausalLM",
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4MoeForConditionalGeneration",
-            )
+        if type(state) is not AscendQwen4ExpModelState or runner.model_config.architecture not in (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
         ):
             return False
 
@@ -103,14 +99,40 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             for cache_groups in runner.speculator.attn_groups
             for group in cache_groups
         )
+        if type(runner.speculator) is AscendMTPSpeculator:
+            draft_supported = (
+                any(backend is AscendQSABackend for backend, _ in draft_pairs)
+                and runner.speculator.attn_architecture == "QSA"
+                and runner.speculator.attn_backend is AscendQSABackend
+            )
+        else:
+            from vllm_ascend.attention import fa_v1
+            from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+            if (
+                type(runner.speculator) is not AscendDFlash2Speculator
+                or runner.vllm_config.kv_transfer_config is not None
+            ):
+                return False
+
+            # A5 updates its plan in the graph. FA3 rebuilds tiling before replay
+            # from the same rejection-corrected device lengths. A selected FA3
+            # backend is already loaded, so never import its optional kernels here.
+            flash = (
+                fa_v1
+                if runner.speculator.supports_decode_metadata_update
+                else sys.modules.get("vllm_ascend.attention.flash_attention_v3")
+            )
+            if flash is None:
+                return False
+            # The runner inventory also includes the draft groups.
+            allowed_builders[flash.AscendFlashAttentionBackend] = (flash.AscendFlashAttentionMetadataBuilder,)
+            draft_supported = all(backend is flash.AscendFlashAttentionBackend for backend, _ in draft_pairs)
         return (
-            bool(target_pairs)
+            draft_supported
             and bool(draft_pairs)
             and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
             and any(backend is AscendQSABackend for backend, _ in target_pairs)
-            and any(backend is AscendQSABackend for backend, _ in draft_pairs)
-            and runner.speculator.attn_architecture == "QSA"
-            and runner.speculator.attn_backend is AscendQSABackend
             and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:
