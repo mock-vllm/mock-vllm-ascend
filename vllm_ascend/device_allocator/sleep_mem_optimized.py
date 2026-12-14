@@ -27,6 +27,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import _groups, get_world_group, init_model_parallel_group
 from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 from vllm_ascend.compilation import acl_graph
 from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME
@@ -109,28 +110,19 @@ class AclGraphSleepWakeupManager:
             wrapper.concrete_aclgraph_entries.clear()
             wrapper.first_run_finished = False
 
-    @staticmethod
-    def reset_model_runner_graph_manager(model_runner: Any) -> None:
-        manager = getattr(model_runner, "cudagraph_manager", None)
-        if manager is None:
-            return
-        if hasattr(manager, "graphs"):
-            manager.graphs.clear()
-        if hasattr(manager, "_graphs_captured"):
-            manager._graphs_captured = False
-
     def sleep(self) -> None:
         self.clear_all_attention_workspaces()
         self.reset_all_graph_params()
         model_runner = self._model_runner_getter()
-        self.reset_model_runner_graph_manager(model_runner)
-        # Wake-up recaptures the draft graphs too. Each manager owns a separate
-        # cache, so clearing the target alone leaves stale batch descriptors.
+        manager = getattr(model_runner, "cudagraph_manager", None)
+        if manager is not None:
+            manager.release_graphs()
+
+        # Wake-up recaptures the draft graphs too.
         speculator = getattr(model_runner, "speculator", None)
-        for name in ("prefill_cudagraph_manager", "decode_cudagraph_manager"):
-            manager = getattr(speculator, name, None)
-            if manager is not None:
-                manager.release_graphs()
+        for attr in vars(speculator).values() if speculator is not None else ():
+            if isinstance(attr, CudaGraphManager):
+                attr.release_graphs()
 
     def wakeup(self, tags: list[str] | None = None) -> None:
         if tags is not None and "kv_cache" not in tags:

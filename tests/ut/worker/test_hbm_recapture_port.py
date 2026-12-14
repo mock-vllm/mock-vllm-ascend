@@ -45,7 +45,7 @@ def recovery():
         logger=Mock(),
         set_current_vllm_config=lambda _: nullcontext(),
         get_dp_group=lambda: NS(dead_dp_ranks=set()),
-        AclGraphSleepWakeupManager=Mock(return_value=NS(sleep=lambda: events.append("discard"))),
+        AclGraphSleepWakeupManager=lambda _, get_runner: NS(sleep=get_runner().cudagraph_manager.release_graphs),
     )
     ns["_rebuild_mc2_after_recovery"] = Mock(side_effect=lambda *_: events.append("mc2"))
     ns["_renew_graph_pool"] = Mock(side_effect=lambda _: events.append("pool"))
