@@ -430,6 +430,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.max_num_tokens = 8192
             worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
             worker.model_config = MagicMock()
@@ -538,6 +539,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner._finegrained_tp_requires_graph = False
             worker.model_runner.max_num_tokens = 8192
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
             worker.model_config = MagicMock()
@@ -603,6 +605,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.max_num_tokens = 8192
             worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
             worker.model_config = MagicMock()
@@ -666,6 +669,7 @@ class TestNPUWorkerV2(TestBase):
                 remove_request=MagicMock(),
             )
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
+            worker.vllm_config.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
             worker.vllm_config.kernel_config = MagicMock()
             worker.vllm_config.kernel_config.enable_jit_warmup = True
             worker.model_config = MagicMock()

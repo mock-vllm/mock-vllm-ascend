@@ -35,7 +35,7 @@ import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm import envs
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, LoRAConfig, VllmConfig, set_current_vllm_config
 from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
@@ -1124,6 +1124,14 @@ class NPUWorker(GPUWorker):
             )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # vLLM 0.34.0's generic V2 warmup samples dummy batches without setting
+        # up LoRA mappings; with LoRA enabled those steps fault on Ascend in the
+        # sampler/post_update kernels. The warmup is only a compile-time
+        # optimization, so leave those kernels to compile lazily on first use.
+        if vllm_version_is("0.34.0") and isinstance(getattr(self.vllm_config, "lora_config", None), LoRAConfig):
+            kernel_config = getattr(self.vllm_config, "kernel_config", None)
+            if kernel_config is not None:
+                kernel_config.enable_jit_warmup = False
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
         if not self.model_config.enforce_eager:
@@ -1205,9 +1213,26 @@ class NPUWorker(GPUWorker):
                 warmup_headroom = 16 << 30  # bytes; transient plus a margin
                 free_bytes = torch.npu.mem_get_info()[0]
                 original_max_num_tokens = self.model_runner.max_num_tokens
+                warmup_max_num_tokens = original_max_num_tokens
                 if free_bytes < warmup_headroom:
                     scale = max(free_bytes, 0) / float(warmup_headroom)
-                    self.model_runner.max_num_tokens = max(1, int(original_max_num_tokens * scale))
+                    warmup_max_num_tokens = max(1, int(original_max_num_tokens * scale))
+                if vllm_version_is("0.34.0") and self.vllm_config.parallel_config.pipeline_parallel_size > 1:
+                    # vLLM 0.34.0 sizes its synthetic warmup batch from
+                    # max_num_tokens on every PP rank and requires the stages to
+                    # build the same batch. Free memory is rank-local, so a
+                    # scaled budget would make the stages disagree and the
+                    # non-first stage's intermediate-tensor copy would fault on
+                    # the shorter received batch. Agree on the smallest budget.
+                    warmup_budget = torch.tensor([warmup_max_num_tokens], dtype=torch.int32)
+                    torch.distributed.all_reduce(
+                        warmup_budget,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=get_pp_group().cpu_group,
+                    )
+                    warmup_max_num_tokens = max(1, int(warmup_budget.item()))
+                if warmup_max_num_tokens != original_max_num_tokens:
+                    self.model_runner.max_num_tokens = warmup_max_num_tokens
                     logger.info(
                         "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
                         free_bytes / (1 << 30),
