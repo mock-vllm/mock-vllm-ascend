@@ -488,6 +488,34 @@ class TestKVPoolScheduler(unittest.TestCase):
                         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
                         lookup.assert_not_called()
 
+    def test_memcache_lookup_timeout_does_not_retry_on_scheduler(self):
+        config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": True})
+        scheduler = create_kv_pool_scheduler(
+            config, use_layerwise=True, kv_cache_config=make_resolved_cache_config(config)
+        )
+        self.addCleanup(scheduler.shutdown_async_lookup)
+        slow = SimpleNamespace(
+            request_id="slow", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"a"] * 4
+        )
+        other = SimpleNamespace(
+            request_id="other", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"b"] * 4
+        )
+        slow_job, other_job = Future(), Future()
+        scheduler._lookup_jobs.update({"slow": (0, slow_job), "other": (0, other_job)})
+        scheduler._lookup_running.update((slow_job, other_job))
+
+        with patch.object(scheduler, "_lookup_external_hit_tokens") as sync_lookup:
+            self.assertEqual(scheduler.get_num_new_matched_tokens(slow, 0), (None, False))
+            self.assertEqual(scheduler.get_num_new_matched_tokens(other, 0), (None, False))
+            slow_job.set_exception(TimeoutError("MemCache lookup timed out"))
+            self.assertEqual(scheduler.get_num_new_matched_tokens(slow, 0), (0, False))
+            self.assertNotIn("slow", scheduler.load_specs)
+            self.assertNotIn("slow", scheduler._lookup_jobs)
+            self.assertIn("slow", scheduler._request_trackers)
+            other_job.set_result(StoreLookupResult(32))
+            self.assertEqual(scheduler.get_num_new_matched_tokens(other, 0), (32, False))
+            sync_lookup.assert_not_called()
+
     def test_memcache_empty_hashes_skip_saturated_lookup_pool(self):
         config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": True})
         scheduler = create_kv_pool_scheduler(

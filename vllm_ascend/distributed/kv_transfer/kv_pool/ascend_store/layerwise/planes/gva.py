@@ -110,8 +110,8 @@ class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
                 try:
                     result = future.result()
                 except Exception:
-                    logger.exception("Async lookup failed req=%s; using normal lookup", request.request_id)
-                    return super().get_num_new_matched_tokens(request, num_computed_tokens)
+                    logger.exception("Async lookup failed req=%s; treating as cache miss", request.request_id)
+                    result = StoreLookupResult(0)
                 self._get_or_create_request_tracker(request.request_id)
                 return self._finalize_external_lookup(request, num_computed_tokens, result)
 
