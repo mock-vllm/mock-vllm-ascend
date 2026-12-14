@@ -214,6 +214,10 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
+        if self.speculator.attn_architecture == "CANN_FLASH_ATTN":
+            # The draft graph prepares lengths and the FlashAttn plan on device.
+            return super().run_fullgraph(desc)
+
         assert self.update_stream is not None
 
         attn_backend = self.speculator.attn_backend

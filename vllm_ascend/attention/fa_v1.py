@@ -18,8 +18,20 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes
+from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes, uses_pcp_sharded_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+
+
+def _flash_attn_buffer_view(buffer: torch.Tensor, length: int) -> torch.Tensor:
+    """Expose only the active prefix to CANN while keeping the graph capture address."""
+    # A regular tensor slice retains the full storage size. FlashAttnMetadata
+    # can then read unused query boundaries past the end of the current batch.
+    assert buffer.is_contiguous() and buffer.storage_offset() == 0 and 0 < length <= buffer.numel()
+    storage = buffer.untyped_storage()[: length * buffer.element_size()]
+    view = torch.empty(0, device=buffer.device, dtype=buffer.dtype).set_(storage, 0, (length,), (1,))
+    assert view.data_ptr() == buffer.data_ptr()
+    return view
 
 
 @dataclass
@@ -58,7 +70,9 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs():
             from cann_ops_transformer.ops import flash_attn_metadata
 
-            max_reqs = vllm_config.scheduler_config.max_num_seqs
+            max_reqs = get_cp_max_num_reqs(vllm_config)
+            self.cu_seqlens_q = torch.empty(max_reqs + 1, dtype=torch.int32, device=device)
+            self.seqused_kv = torch.empty(max_reqs, dtype=torch.int32, device=device)
             # Use CANN's Meta implementation to size the buffer before capture.
             plan_meta = flash_attn_metadata(
                 self.num_heads,
@@ -80,6 +94,10 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         # Dummy requests may have repeated or negative query boundaries.
         boundaries = boundaries.clamp(min=0, max=metadata.num_actual_tokens).cummax(dim=0).values
         lengths = metadata.seq_lens_gpu[:num_reqs].int().clamp(min=1)
+        if self.plan_buffer is not None:
+            # Replay also reads these two tensor arguments at their capture addresses.
+            boundaries = _flash_attn_buffer_view(self.cu_seqlens_q, num_reqs + 1).copy_(boundaries)
+            lengths = _flash_attn_buffer_view(self.seqused_kv, num_reqs).copy_(lengths)
         sliding_window = self.sliding_window
         window = sliding_window - 1 if sliding_window is not None else -1
         # Both CANN operators require the same lengths, mask and layout.
@@ -102,7 +120,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
     def _store_flash_attn_plan(self, plan: torch.Tensor) -> torch.Tensor:
         if self.plan_buffer is None:
             return plan
-        stored_plan = self.plan_buffer[: plan.numel()]
+        stored_plan = _flash_attn_buffer_view(self.plan_buffer, plan.numel())
         stored_plan.copy_(plan)
         return stored_plan
 
@@ -116,8 +134,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         return metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
-        # The capture callback prepares plans inside the graph from the live buffers.
-        return self._build_metadata(common_attn_metadata)
+        return self.build(0, common_attn_metadata)
 
     def _build_metadata(self, common_attn_metadata):
         """Build from exact device lengths; CPU mirrors may be stale after rejection."""
@@ -125,7 +142,7 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         num_reqs = common_attn_metadata.num_reqs
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         seq_lens = common_attn_metadata.seq_lens[:num_reqs]
-        return self.metadata_cls(
+        metadata = self.metadata_cls(
             num_actual_tokens=num_tokens,
             num_decode_tokens=num_tokens,
             num_decodes=num_reqs,
@@ -141,9 +158,19 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             model_runner_type=self.model_config.runner_type,
             flash_attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
         )
+        if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp):
+            metadata.num_decodes, metadata.num_prefills, metadata.num_decode_tokens, _ = (
+                self._split_decodes_and_prefills(common_attn_metadata)
+            )
+            self._finalize_pcp_metadata(metadata, common_attn_metadata.slot_mapping)
+        return metadata
 
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     @classmethod
     def get_runtime_shapes(
         cls,

@@ -252,6 +252,17 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         assert (desc.num_reqs, desc.num_tokens) == (reqs, tokens)
 
 
+def test_run_fullgraph_cann_flash_attn_replays_without_host_metadata():
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.is_draft_model_prefill = False
+    manager.speculator = SimpleNamespace(attn_architecture="CANN_FLASH_ATTN", build_draft_attn_metadatas=MagicMock())
+    desc = SimpleNamespace(num_tokens=8, num_reqs=2)
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph", return_value="result") as replay:
+        assert manager.run_fullgraph(desc) == "result"
+    replay.assert_called_once_with(desc)
+    manager.speculator.build_draft_attn_metadatas.assert_not_called()
+
+
 def test_run_fullgraph_uses_updatable_graph():
     """Verify full-graph replay uses the updatable graph path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
@@ -261,6 +272,7 @@ def test_run_fullgraph_uses_updatable_graph():
     draft_vllm_config = object()
     draft_attn_metadatas = [{"draft": object()}]
     manager.speculator = SimpleNamespace(
+        attn_architecture="GQA",
         attn_backend=backend,
         draft_vllm_config=draft_vllm_config,
         build_draft_attn_metadatas=MagicMock(return_value=draft_attn_metadatas),
@@ -291,6 +303,7 @@ def test_run_fullgraph_uses_legacy_graph():
     draft_vllm_config = object()
     draft_attn_metadatas = [{"draft": object()}]
     manager.speculator = SimpleNamespace(
+        attn_architecture="GQA",
         attn_backend=backend,
         draft_vllm_config=draft_vllm_config,
         build_draft_attn_metadatas=MagicMock(return_value=draft_attn_metadatas),
