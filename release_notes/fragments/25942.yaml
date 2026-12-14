@@ -1,0 +1,8 @@
+pr: 25942
+entries:
+  - category: documentation
+    text: >-
+      The Mooncake layerwise KV pooling guide explains how to verify DCP
+      compatibility when Prefill and Decode share Store objects, and how to
+      tune `--default_kv_lease_ttl` to prevent KV block reads from expiring
+      during large prefill batches.
