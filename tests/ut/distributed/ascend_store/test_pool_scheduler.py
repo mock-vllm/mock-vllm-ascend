@@ -469,7 +469,9 @@ class TestKVPoolScheduler(unittest.TestCase):
                     lookup.assert_not_called()
 
     def test_layerwise_consumer_enable_lookup_controls_pool_probe(self):
-        request = MagicMock(request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4)
+        request = MagicMock(
+            request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
+        )
         for enabled in (False, True):
             with self.subTest(enable_lookup=enabled):
                 config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": enabled})
