@@ -1368,7 +1368,13 @@ class DeepseekV41DecoderLayer(nn.Module):
             return False
         impl = self.self_attn.v41_impl
         metadata = impl._get_layer_metadata(context.attn_metadata)
-        return 0 < metadata.swa.num_actual_tokens <= x.shape[0] and impl._pure_decode(metadata.swa)
+        # A native FlashMLA draft always runs the decode body, but its metadata
+        # never computes the request counters, so ``_pure_decode`` cannot be used
+        # there: gate it on "no prefill rows" instead, exactly like ``_fused_qkv``.
+        decode = impl._pure_decode(metadata.swa) or (
+            getattr(self.self_attn, "is_native_flashmla_draft", False) and metadata.swa.num_prefills == 0
+        )
+        return 0 < metadata.swa.num_actual_tokens <= x.shape[0] and decode
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""

@@ -640,7 +640,13 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch):
         "model.context_wkv_proj.weight": merged_param,
     }
     model = SimpleNamespace(
-        model=SimpleNamespace(num_dspark_layers=1, get_expert_mapping=lambda: []),
+        model=SimpleNamespace(
+            num_dspark_layers=1,
+            get_expert_mapping=lambda: [],
+            # ``load_weights`` packs the FlashMLA Q-A/WKV projection only on that
+            # lane, but it still reads the backend here.
+            vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=None)),
+        ),
         config=SimpleNamespace(num_attention_heads=1),
         rotation_path=None,
         named_parameters=lambda: params.items(),
@@ -730,3 +736,122 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
     assert [call[3] for call in projected] == [rope, rope]
     assert stored[0][1] is slot_mappings[0]
     assert stored[1][1] is slot_mappings[2]
+
+
+@pytest.mark.parametrize("native_flashmla", [True, False])
+def test_dspark_load_weights_packs_qkv_only_on_the_flashmla_lane(monkeypatch, native_flashmla):
+    """The drafter must install the target's packed Q-A/WKV decode projection.
+
+    ``prepare_flashmla_input_projections`` expects layer modules, and the draft
+    keeps its layers in a ``ModuleDict``: iterating the dict yields prefixes and
+    silently packs nothing. Only the FlashMLA lane may pack, because the helper
+    requires the checkpoint's FP8/MXFP8 layout.
+    """
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_ascend.models.deepseek_v41 import input_projections
+
+    wrapper = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    layers = torch.nn.ModuleDict({"61": torch.nn.Module(), "62": torch.nn.Module()})
+    backend = AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41 if native_flashmla else None
+    wrapper.config = SimpleNamespace(num_attention_heads=64)
+    wrapper.model = SimpleNamespace(
+        layers=layers,
+        num_dspark_layers=2,
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=backend)),
+        get_expert_mapping=lambda: [],
+    )
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: 0)
+    packed = []
+    monkeypatch.setattr(
+        input_projections,
+        "prepare_flashmla_input_projections",
+        lambda collected: packed.append(list(collected)),
+    )
+
+    assert wrapper.load_weights([]) == set()
+
+    if native_flashmla:
+        assert packed == [list(layers.values())]
+    else:
+        assert packed == []
+
+
+def test_v41_draft_context_kv_routes_native_flashmla_layers_to_the_fused_writer(monkeypatch):
+    """Native FlashMLA layers hand their raw ``wkv`` projection to the fused writer.
+
+    The fused kernel performs norm + RoPE + cast + store, so no materialized KV row
+    is built for that layer; every other layer keeps the materialized path and the
+    shared RoPE table is still built exactly once.
+    """
+    from vllm_ascend.models.deepseek_v41 import flashmla_kv
+
+    fused, projected, standard = [], [], []
+    state = SimpleNamespace(idle=False)
+    cache = torch.empty(3, 128, 1, 528, dtype=torch.uint8)
+    rope_table = torch.zeros(16, 64)
+    flashmla_attn = SimpleNamespace(
+        is_native_flashmla_draft=True,
+        rotary_emb=SimpleNamespace(layername="mtp.0.attn", flashmla_rope_table=rope_table),
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=cache)),
+        kv_norm=SimpleNamespace(weight=torch.ones(2)),
+    )
+    plain_attn = SimpleNamespace(
+        is_native_flashmla_draft=False,
+        rotary_emb=SimpleNamespace(layername="mtp.1.attn"),
+    )
+
+    def project_shared(kv, positions, attn, rope=None):
+        projected.append(rope)
+        return kv.unsqueeze(1)
+
+    def store_standard(shared_kv, slots, attn=None):
+        standard.append(slots)
+
+    model = SimpleNamespace(
+        num_dspark_layers=2,
+        config=SimpleNamespace(head_dim=2),
+        context_wkv_proj=lambda states: torch.arange(states.shape[0] * 4, dtype=torch.float32).view(states.shape[0], 4),
+        layers={"0": SimpleNamespace(self_attn=flashmla_attn), "1": SimpleNamespace(self_attn=plain_attn)},
+        _project_shared_kv=project_shared,
+        _store_standard_swa_kv=store_standard,
+    )
+    monkeypatch.setattr(
+        flashmla_kv,
+        "cache",
+        SimpleNamespace(
+            idle_dp_step=lambda: state.idle,
+            fused_norm_rope_write=lambda *args: fused.append(args),
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        deepseek_v41_dspark_module,
+        "get_cos_and_sin_dsa",
+        lambda positions, layer_names: ("rope", tuple(layer_names)),
+    )
+
+    states = torch.zeros(3, 2)
+    positions = torch.arange(3)
+    slots = [torch.tensor([0, 1, 2], dtype=torch.int32), torch.tensor([3, 4, 5], dtype=torch.int32)]
+    DeepseekV41DSparkModel.precompute_and_store_context_kv(model, states, positions, slots)
+
+    # The FlashMLA layer hands the raw projection straight to the fused writer.
+    assert len(fused) == 1
+    stored_cache, stored_slots, stored_kv, norm, stored_positions, stored_table = fused[0]
+    assert stored_cache is cache
+    assert stored_slots is slots[0]
+    assert stored_positions is positions
+    assert stored_table is rope_table
+    assert norm is flashmla_attn.kv_norm
+    assert stored_kv.shape == (3, 2)
+    # The plain layer keeps the materialized-KV path, with one shared RoPE table.
+    assert projected == [("rope", ("mtp.0.attn", "mtp.1.attn"))]
+    assert standard == [slots[1]]
+
+    # Idle DP steps must not write, matching the materialized store's guard.
+    state.idle = True
+    DeepseekV41DSparkModel.precompute_and_store_context_kv(model, states, positions, slots)
+    assert len(fused) == 1

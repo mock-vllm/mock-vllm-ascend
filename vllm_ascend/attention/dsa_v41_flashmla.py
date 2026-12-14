@@ -257,7 +257,14 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
             and hasattr(attn, "packed_qkv_weight")
-            and self._pure_decode(local_metadata.swa)
+            and (
+                self._pure_decode(local_metadata.swa)
+                # A native FlashMLA draft always runs the decode body, but its
+                # request counters come back as zero because the draft metadata
+                # never runs the counting phase. Gate on "no prefill rows"
+                # instead of the unusable pure-decode classification.
+                or (getattr(attn, "is_native_flashmla_draft", False) and local_metadata.swa.num_prefills == 0)
+            )
         ):
             return project_decode_qkv(
                 self, attn, hidden_states, local_metadata.swa, local_metadata.positions, packed_input=packed_input
@@ -297,9 +304,16 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
     def _write_decode_swa(self, attn, metadata, latent, positions):
         if not self.kv_ops.idle_dp_step():
-            slots = metadata.flashmla_write_slots
-            if slots is None:
+            if getattr(attn, "is_native_flashmla_draft", False):
+                # A draft block spans several query rows per request, so the
+                # decode-row slots prepared for the target do not line up with
+                # the block's tokens. Write through the per-token physical slots
+                # instead; the fused writer skips the negative padding rows.
                 slots = metadata.flat_slot_mapping
+            else:
+                slots = metadata.flashmla_write_slots
+                if slots is None:
+                    slots = metadata.flat_slot_mapping
             self.kv_ops.fused_norm_rope_write(
                 attn.dsa_attn.swa_cache_layer.kv_cache,
                 slots[: latent.shape[0]],
