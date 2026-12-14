@@ -1183,6 +1183,38 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_config.index_rope_interleaved = getattr(hf_config, "indexer_rope_interleave", False)
         index_types: list[str] = list(map(lambda x: str(x).lower(), getattr(hf_config, "indexer_types", []) or []))
         xlite_config.index_full_mask = list(map(lambda x: x.startswith("full"), index_types))[: xlite_config.n_layers]
+        self._build_c8_masks()
+
+    def _build_c8_masks(self) -> None:
+        """Populate the per-layer sparse-C8 masks from the native sparse-C8 criteria.
+
+        SFA-C8 (main latent cache) is a global switch (``--kv-cache-dtype int8``); LI-C8 (indexer
+        cache) follows the same per-layer checkpoint criterion the native indexer backend reads
+        (``AscendConfig.is_sparse_li_c8_layer``). The xlite backend accepts int8 only, and LI-C8
+        only on full-indexer layers.
+        """
+        xcfg, ascend_config = self.xlite_config, get_ascend_config()
+        layers, prefix = self._get_layers_and_model_prefix()
+        li_c8_mask = [
+            ascend_config.is_sparse_li_c8_layer(f"{prefix}model.layers.{i}.self_attn.indexer")
+            for i in range(xcfg.n_layers)
+        ]
+        if any(li_c8_mask):
+            if self.vllm_config.attention_config.indexer_kv_dtype != "int8":
+                raise ValueError("xlite: LI-C8 supports int8 indexer caches only.")
+            shared = [i for i, c8 in enumerate(li_c8_mask) if c8 and not xcfg.index_full_mask[i]]
+            if shared:
+                raise ValueError(f"xlite: LI-C8 requires full-indexer layers; enabled on shared layers {shared}.")
+            xcfg.index_c8_mask = li_c8_mask
+        if ascend_config.enable_sparse_sfa_c8:
+            if self.vllm_config.cache_config.cache_dtype != "int8":
+                raise ValueError("xlite: SFA-C8 supports int8 kv caches only.")
+            if (
+                ascend_config.sparse_kv_offload_config.enabled
+                or self.vllm_config.attention_config.hisparse_config is not None
+            ):
+                raise NotImplementedError("xlite: SFA-C8 does not support KV offload / hisparse cache layouts.")
+            xcfg.sfa_c8_mask = [True] * xcfg.n_layers
 
     def _build_model(self) -> None:
         super()._build_model()
@@ -1194,31 +1226,73 @@ class DeepseekV32XliteModel(DeepseekV3XliteModel):
         xlite_model.index_k_weights_proj = get_layer_weights(
             layers, "self_attn.indexer.wk_weights_proj.weight", mask=mask
         )
-        # xlite backend expects index_k_norm and index_k_norm_bias to have dtype=torch.float32 or the model dtype
-        xlite_model.index_k_norm = get_layer_weights(layers, "self_attn.indexer.k_norm.weight", mask=mask)
-        xlite_model.index_k_norm_bias = get_layer_weights(layers, "self_attn.indexer.k_norm.bias", mask=mask)
+        # xlite backend expects index_k_norm and index_k_norm_bias to have dtype=torch.float32 or the model dtype;
+        # the LI-C8 prepare kernel accepts FP32 LayerNorm params only.
+        li_c8 = any(getattr(self.xlite_config, "index_c8_mask", ()) or ())
+        norm_post = (lambda w: w.to(torch.float32)) if li_c8 else None
+        xlite_model.index_k_norm = get_layer_weights(
+            layers, "self_attn.indexer.k_norm.weight", mask=mask, post_processor=norm_post
+        )
+        xlite_model.index_k_norm_bias = get_layer_weights(
+            layers, "self_attn.indexer.k_norm.bias", mask=mask, post_processor=norm_post
+        )
+
+    def _split_packed_sfa_cache(self, packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Split the native packed SFA-C8 page row into the backend's separate planes.
+
+        The native SFA-C8 cache stores one ``[int8 latent | bf16 rope bytes | fp32 per-128-group
+        scales]`` byte row per token (`get_sfa_qsfa_packed_head_dim`); the backend consumes three
+        planes instead. All results are zero-copy views of ``packed``, so the native and xlite
+        stacks keep writing and reading the same storage.
+        """
+        xcfg = self.xlite_config
+        rope_end = xcfg.kv_lora_rank + 2 * xcfg.rope_head_dim
+        knope = packed[..., : xcfg.kv_lora_rank]
+        pe = (
+            packed[..., xcfg.kv_lora_rank : rope_end].view(self.dtype)
+            if xcfg.rope_head_dim
+            else packed.new_empty((*packed.shape[:-1], 0), dtype=self.dtype)
+        )
+        return knope, pe, packed[..., rope_end:].view(torch.float32)
 
     def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
         # Full-indexer layers own an attention entry plus their indexer entry; the runner drops
         # the shared-indexer aliases, so masked layers carry no indexer entry at all.
-        # TODO: consider the compatibility with `enable_sparse_sfa_c8` and `enable_sparse_li_c8`
         xcfg = self.xlite_config
         if xcfg.index_head_dim in (xcfg.kv_lora_rank, xcfg.rope_head_dim):
             raise RuntimeError("xlite does not support `index_head_dim == kv_lora_rank or rope_head_dim` for DSA.")
         index_mask: list[bool] = (getattr(xcfg, "index_full_mask", None) or [True] * xcfg.n_layers)[: xcfg.n_layers]
+        li_c8_mask: list[bool] = getattr(xcfg, "index_c8_mask", None) or [False] * xcfg.n_layers
+        sfa_c8_mask: list[bool] = getattr(xcfg, "sfa_c8_mask", None) or [False] * xcfg.n_layers
         result: list[tuple[torch.Tensor, ...]] = []
         for layer in range(xcfg.n_layers):
             entries = kv_caches.get(layer, {})
             attn = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG not in name), None)
             if attn is None:
                 raise ValueError(f"xlite: no attention cache registered for layer {layer}")
-            index = _DUMMY_TENSOR
+            attn_planes = as_cache_tuple(attn)
+            planes: list[torch.Tensor]
+            sfa_tail: list[torch.Tensor] = []
+            if sfa_c8_mask[layer]:
+                knope, pe, k_scale = self._split_packed_sfa_cache(attn_planes[0])
+                planes = [knope, pe]
+                if not li_c8_mask[layer]:
+                    # SFA-C8 tuples always span five planes; an empty LI-scale slot fills index 3.
+                    sfa_tail.append(_DUMMY_TENSOR)
+                sfa_tail.append(k_scale)
+            else:
+                planes = list(attn_planes)
             if index_mask[layer]:
                 indexer = next((c for name, c in entries.items() if _INDEXER_CACHE_TAG in name), None)
                 if indexer is None:
                     raise ValueError(f"xlite: no index_k_cache registered for full-indexer layer {layer}")
-                index = as_cache_tuple(indexer)[0]
-            result.append((*as_cache_tuple(attn), index))
+                index_planes = as_cache_tuple(indexer)
+                # LI-C8 layers carry a paired FP16 per-token scale plane.
+                planes.extend(index_planes[:2] if li_c8_mask[layer] else index_planes[:1])
+            else:
+                planes.append(_DUMMY_TENSOR)
+            planes.extend(sfa_tail)
+            result.append(tuple(planes))
         return result
 
 

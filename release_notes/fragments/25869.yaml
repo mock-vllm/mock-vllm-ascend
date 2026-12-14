@@ -1,0 +1,8 @@
+pr: 25869
+entries:
+  - category: feature
+    text: >-
+      Users can now enable sparse W8A8C8 KV caches with XliteGraph on GLM-5.3-class DSA models:
+      serve with --kv-cache-dtype int8 --attention_config.indexer_kv_dtype int8 and
+      additional_config.xlite_graph_config.enabled. Requires an xlite wheel with the matching
+      backend sparse-C8 support; fp8 KV-cache C8 variants remain unsupported under XliteGraph.
