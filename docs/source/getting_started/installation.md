@@ -31,6 +31,7 @@ The following hardware and software stack is validated together for this release
     | Runtime environment | Python | `{{ release_image_python_version }}` | Python version used by the validated release image |
     | Host enablement | Ascend HDK | `{{ release_hdk_version_a2_a3_300i_200i }}` | Driver and firmware for A2, A3, Atlas 300I Duo, and Atlas 200I Pro |
     | ^^ | ^^ | `{{ release_hdk_version_a5 }}` | Driver and firmware for Atlas 850E and Atlas 650E |
+    | Host enablement | Ascend Docker Runtime | `26.3.0` or later | Mounts the host NPU devices and driver paths into containers; used by the two container-based paths |
     | Ascend runtime | CANN Toolkit + Ops | `{{ release_cann_version }}` | Ascend user-space runtime, including the CANN Toolkit and hardware-specific Ops packages |
     | Ascend runtime | NNAL | `{{ release_nnal_version }}` | Provides `libatb.so` and ATB runtime capabilities |
     | Framework | PyTorch | `{{ release_pytorch_version }}` | Tensor framework used by vLLM |
@@ -44,6 +45,8 @@ The following hardware and software stack is validated together for this release
     | Hardware plugin | vLLM Ascend | `{{ release_vllm_ascend_version }}` | Connects vLLM to the Ascend software stack |
 
     The versions and requirements in the table above are validated as one compatibility set. Do not arbitrarily mix versions from different releases.
+
+    Ascend Docker Runtime ships with MindCluster and is not part of this release's version set: the container-based paths need `26.3.0` or later on the host, as described in [Use Ascend Docker Runtime](#installation-ascend-docker-runtime).
 
     For another release, select a complete row from [Versioning Policy > Release compatibility matrix](../community/versioning_policy.md#release-compatibility-matrix).
 
