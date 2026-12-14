@@ -312,7 +312,7 @@ The response should list the configured model name. After startup, use [Section 
 
 ### 5.2 Basic PD Separation Deployment
 
-Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Run Prefill and Decode commands in separate terminals, then start the proxy after both APIs are ready.
+Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#4-mooncake-component-preparation). Run Prefill and Decode commands in separate terminals, then start the proxy after both APIs are ready.
 
 === "A2 series"
 
