@@ -864,6 +864,80 @@ class TestSnapshotIsolationCPU(unittest.TestCase):
         self.assertTrue(raised, "append should surface the writer failure")
         self.assertFalse(writer._thread.is_alive())
 
+    def _seed_previous_snapshot(self, fingerprint) -> tuple[str, str]:
+        """Place a complete old snapshot pair at the final paths."""
+        manifest_path, blob_path = self.loader._snapshot_paths(fingerprint)
+        os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
+        with open(blob_path, "wb") as f:
+            f.write(b"old blob")
+        with open(manifest_path, "w") as f:
+            json.dump({"world_rank": 0, "tensors": {}, "sha256": "0" * 64, "fingerprint": fingerprint}, f)
+        return manifest_path, blob_path
+
+    def test_publish_failure_keeps_the_previous_snapshot_pair_intact(self):
+        """A manifest write failure must never pair a new blob with the old manifest.
+
+        The manifest is written to its temporary file before anything is
+        renamed, so a disk error during publication leaves the previous
+        manifest and blob untouched instead of mixing layouts.
+        """
+        fingerprint = {"model": "republish", "model_role": "target", "kv_role": "kv_producer"}
+        manifest_path, blob_path = self._seed_previous_snapshot(fingerprint)
+        manifest = {"world_rank": 0, "tensors": {}, "sha256": "b" * 64, "fingerprint": fingerprint}
+
+        with (
+            patch.object(bigtensorloader_module.json, "dump", side_effect=OSError("disk full")),
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch("vllm_ascend.model_loader.bigtensorloader.bigtensorloader.logger.exception") as log_exception,
+        ):
+            writer = self.loader._make_snapshot_writer(fingerprint)
+            writer.append(b"new blob")
+            writer.finish(manifest)
+            writer.wait()
+
+        log_exception.assert_called_once()
+        self.assertEqual(set(os.listdir(os.path.dirname(manifest_path))), {"0.json", "0.snapshot"})
+        with open(blob_path, "rb") as f:
+            self.assertEqual(f.read(), b"old blob")
+        with open(manifest_path) as f:
+            self.assertEqual(json.load(f)["sha256"], "0" * 64)
+
+    def test_interrupted_publish_leaves_no_usable_snapshot(self):
+        """A failure between the two renames must drop the manifest, not pair it with a new blob.
+
+        The stale manifest is removed before the blob is renamed into place, so
+        an interruption at that point leaves the directory without a manifest;
+        the next startup then treats the path as having no snapshot and loads
+        fresh instead of restoring a new blob through old offsets.
+        """
+        fingerprint = {"model": "interrupted", "model_role": "target", "kv_role": "kv_producer"}
+        manifest_path, blob_path = self._seed_previous_snapshot(fingerprint)
+        manifest = {"world_rank": 0, "tensors": {}, "sha256": "b" * 64, "fingerprint": fingerprint}
+        real_replace = os.replace
+
+        def replace_but_interrupt_the_blob(src, dst):
+            if dst == blob_path:
+                raise OSError("interrupted between renames")
+            return real_replace(src, dst)
+
+        with (
+            patch.object(bigtensorloader_module.os, "replace", side_effect=replace_but_interrupt_the_blob),
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch("vllm_ascend.model_loader.bigtensorloader.bigtensorloader.logger.exception") as log_exception,
+        ):
+            writer = self.loader._make_snapshot_writer(fingerprint)
+            writer.append(b"new blob")
+            writer.finish(manifest)
+            writer.wait()
+
+        log_exception.assert_called_once()
+        self.assertFalse(os.path.exists(manifest_path), "the stale manifest must be gone once the blob is renamed")
+        with open(blob_path, "rb") as f:
+            self.assertEqual(f.read(), b"old blob")
+        self.assertEqual(set(os.listdir(os.path.dirname(manifest_path))), {"0.snapshot"})
+
     def test_restore_failure_preserves_snapshot_for_concurrent_reader(self):
         vllm_config = self._vllm_config("kv_consumer")
         model_config = self._model_config()
