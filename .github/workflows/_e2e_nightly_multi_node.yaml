@@ -616,6 +616,88 @@ jobs:
           echo "vllm_ascend_hash=${HASH_vllm_ascend:-N/A}" >> "$GITHUB_OUTPUT"
           rm -f "$LEADER_TMP"
 
+      - name: Archive requested paths before pod deletion
+        if: ${{ always() && !cancelled() }}
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          DOWNLOAD_PATH="${DOWNLOAD_SPEC:-}"
+          [ -n "$DOWNLOAD_PATH" ] || [ "${DEFAULT_DOWNLOAD_PATHS:-[]}" != "[]" ] || exit 0
+          [ -n "${LWS_NAME:-}" ] || exit 0
+
+          # Archive once after the test finishes, before deleting running pods.
+          # The exit trap covers pods that exit earlier.
+          pids=()
+          while IFS=$'\t' read -r node requested_path; do
+            index="${node#node}"
+            if [ "$index" -eq 0 ]; then
+              pod="${LWS_NAME}-0"
+              container=vllm-leader
+            else
+              pod="${LWS_NAME}-0-${index}"
+              container=vllm-worker
+            fi
+            echo "Archiving requested path from $pod: $requested_path"
+            (
+              if ! timeout --kill-after=10s 480s kubectl exec "$pod" -c "$container" -n "$NAMESPACE" -- \
+                  /bin/bash /root/.cache/tests/download_archive.sh --strict; then
+                echo "::warning::Could not archive $requested_path from $pod before deletion"
+              fi
+            ) &
+            pids+=($!)
+          done < <(python3 .github/workflows/scripts/collect_download.py \
+            "$DOWNLOAD_PATH" --defaults-json "${DEFAULT_DOWNLOAD_PATHS:-[]}" \
+            --list --node-count "${{ inputs.size }}")
+
+          if [ "${#pids[@]}" -gt 0 ]; then
+            for pid in "${pids[@]}"; do
+              wait "$pid" || true
+            done
+          fi
+
+      - name: Post process
+        if: always()
+        run: |
+          if [ -z "${LWS_NAME:-}" ]; then
+            echo "LWS_NAME is not set; skipping LWS cleanup."
+            exit 0
+          fi
+
+          echo "Current pod status:"
+          kubectl --request-timeout=30s get pods -n "$NAMESPACE" --ignore-not-found=true || true
+
+          echo "Deleting resources for [$LWS_NAME]..."
+          if [ ! -f ./lws.yaml ] || ! kubectl --request-timeout=30s delete -f ./lws.yaml --ignore-not-found=true --wait=false; then
+            echo "Deleting [$LWS_NAME] by resource name..."
+            kubectl --request-timeout=30s delete leaderworkerset.leaderworkerset.x-k8s.io "$LWS_NAME" -n "$NAMESPACE" --ignore-not-found=true --wait=false || true
+            kubectl --request-timeout=30s delete svc "${LWS_NAME}-leader" -n "$NAMESPACE" --ignore-not-found=true || true
+          fi
+
+          echo "Waiting for pods of [$LWS_NAME] to fully terminate..."
+          TIMEOUT=300
+          SLEEP_INTERVAL=5
+          START_TIME=$(date +%s)
+          while true; do
+            ELAPSED=$(( $(date +%s) - START_TIME ))
+            if [[ $ELAPSED -ge $TIMEOUT ]]; then
+              echo "Timeout reached ($TIMEOUT seconds) waiting for termination, continuing anyway."
+              kubectl --request-timeout=30s get pods -n "$NAMESPACE" | grep "^${LWS_NAME}-" || true
+              break
+            fi
+            if ! POD_NAMES=$(kubectl --request-timeout=30s get pods -n "$NAMESPACE" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); then
+              echo "Warning: failed to query pods for [$LWS_NAME], retrying..."
+              sleep $SLEEP_INTERVAL
+              continue
+            fi
+            PODS_EXIST=$(printf '%s\n' "$POD_NAMES" | tr ' ' '\n' | grep "^${LWS_NAME}-" || true)
+            if [[ -z "$PODS_EXIST" ]]; then
+              echo "All pods for [$LWS_NAME] have terminated."
+              break
+            fi
+            echo "Waiting for pods to terminate: $PODS_EXIST"
+            sleep $SLEEP_INTERVAL
+          done
+
       - name: Dispatch Daily Issue update
         id: daily-report
         if: >-
@@ -742,59 +824,6 @@ jobs:
             ls -la "$SRC" 2>/dev/null || echo "Directory does not exist"
           fi
 
-      - name: Post process
-        if: always()
-        run: |
-          DOWNLOAD_PATH="${DOWNLOAD_SPEC:-}"
-          # Archive once after the test finishes, before deleting running pods.
-          # The exit trap covers pods that exit earlier.
-          if [ -n "$DOWNLOAD_PATH" ] || [ "${DEFAULT_DOWNLOAD_PATHS:-[]}" != "[]" ]; then
-            while IFS=$'\t' read -r node requested_path; do
-              index="${node#node}"
-              if [ "$index" -eq 0 ]; then
-                pod="${LWS_NAME}-0"
-                container=vllm-leader
-              else
-                pod="${LWS_NAME}-0-${index}"
-                container=vllm-worker
-              fi
-              echo "Archiving requested path from $pod: $requested_path"
-              if ! kubectl exec "$pod" -c "$container" -n "$NAMESPACE" -- \
-                  /bin/bash /root/.cache/tests/download_archive.sh --strict; then
-                echo "::warning::Could not archive $requested_path from $pod before deletion"
-              fi
-            done < <(python3 .github/workflows/scripts/collect_download.py \
-              "$DOWNLOAD_PATH" --defaults-json "${DEFAULT_DOWNLOAD_PATHS:-[]}" \
-              --list --node-count ${{ inputs.size }})
-          fi
-
-          echo "Current pod status:"
-          kubectl get pods -n "$NAMESPACE" --ignore-not-found=true
-
-          echo "Deleting resources for [$LWS_NAME]..."
-          kubectl delete -f ./lws.yaml --ignore-not-found=true --wait=false || true
-
-          echo "Waiting for pods of [$LWS_NAME] to fully terminate..."
-          TIMEOUT=300
-          SLEEP_INTERVAL=5
-          START_TIME=$(date +%s)
-          while true; do
-            ELAPSED=$(( $(date +%s) - START_TIME ))
-            if [[ $ELAPSED -ge $TIMEOUT ]]; then
-              echo "Timeout reached ($TIMEOUT seconds) waiting for termination, continuing anyway."
-              kubectl get pods -n "$NAMESPACE" | grep "^${LWS_NAME}-" || true
-              break
-            fi
-            PODS_EXIST=$(kubectl get pods -n "$NAMESPACE" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null \
-              | tr ' ' '\n' | grep "^${LWS_NAME}-" || true)
-            if [[ -z "$PODS_EXIST" ]]; then
-              echo "All pods for [$LWS_NAME] have terminated."
-              break
-            fi
-            echo "Waiting for pods to terminate: $PODS_EXIST"
-            sleep $SLEEP_INTERVAL
-          done
-
       - name: Collect requested paths from test pods
         if: always()
         id: collect_download
@@ -819,7 +848,7 @@ jobs:
               else
                 pod="${LWS_NAME}-0-${index}"
               fi
-              phase=$(kubectl get pod "$pod" -n "$NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+              phase=$(kubectl --request-timeout=30s get pod "$pod" -n "$NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
               if [ "$phase" = "Running" ] || [ "$phase" = "Pending" ]; then
                 pending=1
               fi
