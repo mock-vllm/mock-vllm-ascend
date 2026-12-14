@@ -235,6 +235,12 @@ For roles, placement, tenancy, and other pool options, see
 
 - Start with the default prefetch distance of `2`. Increase it if layers wait
   for remote loads; reduce it if early transfers contend with other communication.
+- Tune the Mooncake Store read lease for your workload. A large
+  `--max-num-batched-tokens` can make a prefill step take longer, so the lease
+  may expire before all layerwise KV block reads finish. If reads fail due to
+  lease expiry, increase `mooncake_master`'s `--default_kv_lease_ttl` (in
+  milliseconds) to cover the time from opening the read session to the last
+  layerwise read. Verify the setting under representative load.
 - Evaluate time to first token and throughput with representative prompt lengths
   and prefix hit rates. Benefits depend on how much transfer the attention
   computation can hide and on contention with HCCL or expert-parallel traffic.
