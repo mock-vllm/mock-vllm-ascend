@@ -1,0 +1,11 @@
+pr: 26045
+entries:
+  - category: documentation
+    text: >-
+      Updated the DeepSeek-V4.1-Flash A2 PD deployment guide: the documented A2
+      Prefill configuration keeps enable_fused_mc2 at its default value 0
+      (fused MC2 disabled) on both roles instead of forcing "enable_fused_mc2":
+      2 (CANN MegaMoE), and the mode mapping in the key-parameter notes now
+      matches the current code.
+    model: deepseek-v4.1-flash
+    hardware: [A2]
