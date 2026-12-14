@@ -23,11 +23,11 @@ import pytest
 import torch
 from vllm.v1.worker import gpu_worker
 
-from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackendImpl,
-    mxfp_paged_cache_views,
-)
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
+from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.worker import NPUWorker
@@ -54,7 +54,11 @@ def worker(monkeypatch, calls):
     worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
     model_runner = MagicMock(spec=NPUModelRunner)
     model_runner.model = Mock(named_buffers=Mock(return_value=[]))
-    model_runner.restore_c8_mxfp_v_scale_caches.side_effect = calls.model_runner.restore_c8_mxfp_v_scale_caches
+    scale = Mock(spec=MXFPVScale, is_bound=True)
+    scale.restore_cache.side_effect = calls.scale.restore_cache
+    model_runner.compilation_config = SimpleNamespace(
+        static_forward_context={"attn": SimpleNamespace(mxfp_v_scale=scale)}
+    )
     worker.model_runner = model_runner
     return worker
 
@@ -170,7 +174,7 @@ def test_wake_without_a_sleep_skips_extra_cleanup(monkeypatch, worker, calls):
     worker.wake_up()
 
     calls.sleep_wakeup_manager.wakeup.assert_not_called()
-    calls.model_runner.restore_c8_mxfp_v_scale_caches.assert_called_once_with()
+    calls.scale.restore_cache.assert_called_once_with()
 
 
 def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, calls):
@@ -188,7 +192,7 @@ def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, call
     calls.reset_mock()
 
     worker.wake_up(["weights"])
-    calls.model_runner.restore_c8_mxfp_v_scale_caches.assert_not_called()
+    calls.scale.restore_cache.assert_not_called()
     calls.connector.restore_kv_caches.assert_not_called()
     calls.global_te.reregister_buffer.assert_not_called()
     calls.reset_mock()
@@ -196,7 +200,7 @@ def test_sleep_and_kv_wake_pair_the_kv_connector_hooks(monkeypatch, worker, call
     worker.wake_up(["kv_cache"])
     assert names(calls) == [
         "backend.resume",
-        "model_runner.restore_c8_mxfp_v_scale_caches",
+        "scale.restore_cache",
         "connector.restore_kv_caches",
         "global_te.reregister_buffer",
         "synchronize_device",
@@ -221,7 +225,7 @@ def test_discard_and_kv_wake_align_mooncake_and_kv_connector_order(monkeypatch, 
     worker.wake_up(["kv_cache"])
     assert names(calls) == [
         "backend.resume",
-        "model_runner.restore_c8_mxfp_v_scale_caches",
+        "scale.restore_cache",
         "connector.restore_kv_caches",
         "global_te.reregister_buffer",
         "synchronize_device",
@@ -239,7 +243,7 @@ def test_kv_only_release_and_wake_work_with_nz_enabled(monkeypatch, worker, call
         "global_te.unregister_buffer",
         "backend.discard",
         "backend.resume",
-        "model_runner.restore_c8_mxfp_v_scale_caches",
+        "scale.restore_cache",
         "global_te.reregister_buffer",
         "synchronize_device",
     ]
@@ -271,22 +275,13 @@ def _make_c8_mxfp_runner():
     pitch = heads * block * (k_dim + v_dim + (k_dim + v_dim) // 32)
     raw = torch.zeros((num_pages * pitch,), dtype=torch.int8)
     views = mxfp_paged_cache_views(raw, num_pages, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
-    layer = torch.nn.Module()
-    layer.register_parameter(
-        "v_cache_scale",
-        torch.nn.Parameter(
-            torch.arange(heads * v_dim, dtype=torch.int32).remainder(251).to(torch.uint8),
-            requires_grad=False,
-        ),
-    )
-    layer.impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
-    layer.kv_cache = views
+    layer = make_mxfp_layer(heads, v_dim)
     runner = object.__new__(NPUModelRunner)
     runner.model = layer
     runner.get_draft_model = lambda: None
     runner.kv_cache_config = SimpleNamespace(num_blocks=num_pages)
     runner.compilation_config = SimpleNamespace(static_forward_context={"attn": layer})
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     return raw, layer, runner
 
 

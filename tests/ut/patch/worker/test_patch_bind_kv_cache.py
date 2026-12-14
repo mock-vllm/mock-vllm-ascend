@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -26,6 +27,7 @@ class _TensorOnlyAttentionLayer:
     def __init__(self) -> None:
         self.kv_cache: object = torch.empty(0)
         self.bind_called = False
+        self.impl = Mock(spec=["bind_kv_cache"])
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         self.bind_called = True
@@ -46,7 +48,19 @@ def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
     )
 
     assert layer.bind_called is False
+    layer.impl.bind_kv_cache.assert_not_called()
     assert layer.kv_cache is allocated
+
+
+def test_layer_binding_takes_precedence_over_backend() -> None:
+    layer = Mock(binds_materialized_kv_cache=True)
+    layer.impl.binds_materialized_kv_cache = True
+    cache = (torch.empty(0), torch.empty(0))
+
+    patch_bind_kv_cache.bind_kv_cache_to_layers({"attn": cache}, {"attn": layer})
+
+    layer.bind_kv_cache.assert_called_once_with(cache)
+    layer.impl.bind_kv_cache.assert_not_called()
 
 
 @pytest.mark.parametrize("container_type", [list, tuple])

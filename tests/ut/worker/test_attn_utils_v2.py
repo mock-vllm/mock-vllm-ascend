@@ -25,6 +25,7 @@ from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention import dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec, mxfp_paged_cache_views
@@ -62,6 +63,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2 import attn_utils
@@ -819,7 +821,6 @@ def test_v2_zeroer_constructs_component_zeroers(monkeypatch):
         kernel_block_sizes=[4],
         static_forward_context=context,
         num_blocks=2,
-        cache_dtype="auto",
     )
 
     assert len(RecordingZeroer.calls) == 2
@@ -886,7 +887,6 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
         "kernel_block_sizes": [4],
         "static_forward_context": {},
         "num_blocks": 2,
-        "cache_dtype": "auto",
         "excluded_cache_components": set(),
     }
 
@@ -925,7 +925,6 @@ def test_v2_zeroer_covers_each_mla_component_view():
         kernel_block_sizes=[128],
         static_forward_context={"layer": SimpleNamespace(kv_cache=(nope, rope))},
         num_blocks=2,
-        cache_dtype="auto",
     )
 
     assert len(zeroer._zeroers) == 2
@@ -944,6 +943,9 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     raw = torch.full((128 + num_blocks * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
     spec = mxfp_cache_spec(_plain_full_attention_spec())
+    layer = make_mxfp_layer(heads, v_dim)
+    layer.v_cache_scale.fill_(37)
+    bind_kv_cache_to_layers({"attn": views}, {"attn": layer})
     zeroer = AscendV2KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=[
@@ -955,12 +957,11 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
             )
         ],
         kernel_block_sizes=[512],
-        static_forward_context={"attn": SimpleNamespace(kv_cache=views)},
+        static_forward_context={"attn": layer},
         num_blocks=num_blocks,
-        cache_dtype="mxfp8",
     )
 
-    # The 4-tuple is truncated: only k, v and k_scale components are zeroed.
+    # Only K, V and dynamic K scales participate in zeroing.
     assert len(zeroer._zeroers) == 3
 
     # CPU runners cannot launch the Triton kernel; replay its segment-table
@@ -3020,7 +3021,6 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
 
 def test_mrv2_binds_v41_cache_views_directly():
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
     vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     v41_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn.attn", object())
