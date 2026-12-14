@@ -149,6 +149,34 @@ class FlashMLALongMetadataBuilder(_FlashMLAQueryMetadata, AscendDSAV41AttentionM
 
 
 class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The fused KV writer is captured into the FULL decode graph together with
+        # the step's write coordinates, and UpdatableGraph only refreshes registered
+        # attention-operator parameters (AscendDSAV41Impl.update_graph_params is a
+        # no-op), so the captured graph pins these buffers' addresses. Content is
+        # refreshed in place on every build. Slots are int32 (the writer's ABI),
+        # which also removes the per-layer int64 -> int32 cast in front of the
+        # kernel; positions stay int64. Both must be builder-owned: handing over the
+        # runner's prefix views makes the captured graph read stale values, which
+        # collapses the draft acceptance length (measured 3.84 -> 2.16).
+        device = self._flat_slot_mapping.device
+        self._graph_stable_slots = torch.empty(self._max_tokens, dtype=torch.int32, device=device)
+        self._graph_stable_positions = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
+
+    @staticmethod
+    def _publish(buf: torch.Tensor, tensor: torch.Tensor, name: str) -> torch.Tensor:
+        """Refresh ``buf`` in place with this step's values and return its prefix view."""
+        n = tensor.numel()
+        if n > buf.numel():
+            raise RuntimeError(
+                f"{name} needs {n} rows but the graph-stable buffer only holds "
+                f"{buf.numel()}. Reallocating would leave every captured ACL graph bound to "
+                "the discarded storage; raise --max-num-batched-tokens instead."
+            )
+        buf[:n].copy_(tensor.reshape(-1))
+        return buf[:n].reshape(tensor.shape)
+
     def build_req_metadata(
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
     ):
@@ -157,6 +185,16 @@ class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)
         self._prepare_query_inputs(common, req, **kwargs)
+        # The fused KV writer is captured with the step's write coordinates, so both
+        # have to live in graph-stable buffers (see __init__).
+        if req.flat_slot_mapping is not None:
+            req.flat_slot_mapping = self._publish(
+                self._graph_stable_slots, req.flat_slot_mapping, "flat_slot_mapping"
+            )
+        if req.positions is not None:
+            req.positions = self._publish(
+                self._graph_stable_positions, req.positions, "positions"
+            )
         if self._build_query_metadata:
             AscendDSAV41IndexerMetadataBuilder._build_qli_metadata(self, common, req, **kwargs)
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)

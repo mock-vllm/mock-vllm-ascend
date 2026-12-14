@@ -73,17 +73,32 @@ def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("has_weights", "prefills", "eligible"), [(True, 0, True), (True, 1, False), (False, 0, False)]
+    ("has_weights", "prefills", "decodes", "native_draft", "eligible"),
+    [
+        (True, 0, 1, False, True),
+        (True, 1, 0, False, False),
+        (False, 0, 1, False, False),
+        # A native draft never fills the request counters: "no prefill rows" is
+        # the decode classification for it (same rule as ``_fused_qkv``).
+        (True, 0, 0, True, True),
+        (True, 1, 0, True, False),
+    ],
 )
-def test_megamhc_reuses_loaded_flashmla_decode_projection(monkeypatch, has_weights, prefills, eligible):
+def test_megamhc_reuses_loaded_flashmla_decode_projection(
+    monkeypatch, has_weights, prefills, decodes, native_draft, eligible
+):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
-    swa = SimpleNamespace(num_actual_tokens=7, num_actual_reqs=1, num_reqs=1, num_decodes=1, num_prefills=prefills)
+    swa = SimpleNamespace(
+        num_actual_tokens=7, num_actual_reqs=1, num_reqs=1, num_decodes=decodes, num_prefills=prefills
+    )
     monkeypatch.setattr(impl, "_get_layer_metadata", lambda _: SimpleNamespace(swa=swa))
     monkeypatch.setattr(model, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(model, "get_forward_context", lambda: SimpleNamespace(attn_metadata={}))
     attn = SimpleNamespace(v41_impl=impl)
     if has_weights:
         attn.packed_qkv_weight = torch.empty(0)
+    if native_draft:
+        attn.is_native_flashmla_draft = True
     decoder = object.__new__(model.DeepseekV41DecoderLayer)
     torch.nn.Module.__init__(decoder)
     decoder.use_sequence_parallel = False
