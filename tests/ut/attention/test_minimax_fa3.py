@@ -16,6 +16,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from vllm_ascend.models.speculative_config import supports_in_graph_draft_tiling
+
 ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -288,6 +290,7 @@ def fa3(monkeypatch, profiles):
         "CUDAGraphMode": NS(FULL_DECODE_ONLY="full_decode_only"),
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
+        "supports_in_graph_draft_tiling": supports_in_graph_draft_tiling,
         "FlashAttentionNpu3Model": profiles.FlashAttentionNpu3Model,
         "get_current_hardware_profile": lambda: profiles.get_hardware_profile(profiles.AscendDeviceType.A3),
         "get_current_vllm_config_or_none": lambda: None,
@@ -350,13 +353,20 @@ def test_fa3_pcp_reorder_threshold(fa3, monkeypatch, pcp_size, expected):
     )
     config = NS(
         parallel_config=NS(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=1),
-        speculative_config=NS(num_speculative_tokens=3, max_num_new_slots_for_drafting=1),
+        speculative_config=NS(
+            method="eagle3",
+            target_model_config=NS(architecture="Qwen3ForCausalLM"),
+            draft_model_config=NS(architecture="LlamaForCausalLMEagle3"),
+            num_speculative_tokens=3,
+            max_num_new_slots_for_drafting=1,
+        ),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode=None),
     )
     builder = cls(NS(block_size=128), [], config, torch.device("cpu"))
     assert builder.use_pcp == (pcp_size > 1)
     assert builder.reorder_batch_threshold == expected
+    assert builder.supports_draft_decode_metadata_update == (pcp_size == 1)
 
 
 @pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
@@ -783,6 +793,28 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
 
 
+@pytest.mark.parametrize(
+    "method,target,draft,expected",
+    [
+        ("eagle3", "Qwen3ForCausalLM", "LlamaForCausalLMEagle3", True),
+        ("eagle3", "Qwen3ForCausalLM", "OtherDraft", False),
+        ("eagle3", "OtherTarget", "LlamaForCausalLMEagle3", False),
+        ("mtp", "Qwen3ForCausalLM", "LlamaForCausalLMEagle3", False),
+    ],
+)
+def test_fa3_draft_tiling_opt_in(fa3, method, target, draft, expected):
+    config = NS(
+        speculative_config=NS(
+            method=method, target_model_config=NS(architecture=target), draft_model_config=NS(architecture=draft)
+        ),
+        parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        scheduler_config=NS(max_num_seqs=4),
+        compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode=None),
+    )
+    builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=128), [], config, torch.device("cpu"))
+    assert builder.supports_draft_decode_metadata_update is expected
+
+
 def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.block_size = 128
@@ -915,7 +947,9 @@ def test_scheduler_warmup_precedes_metadata_builder(
     warmup = Mock()
     monkeypatch.setitem(namespace, "_initialize_fa3_scheduler", warmup)
     config = NS(
-        speculative_config=NS(method=method, enforce_eager=eager) if method else None,
+        speculative_config=NS(method=method, enforce_eager=eager, target_model_config=None, draft_model_config=None)
+        if method
+        else None,
         model_config=NS(dtype=torch.float16),
         cache_config=NS(block_size=block_size),
         parallel_config=NS(prefill_context_parallel_size=1),

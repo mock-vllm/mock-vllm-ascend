@@ -38,6 +38,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.models.speculative_config import supports_in_graph_draft_tiling
 
 
 def _get_window_size(sliding_window: int | None, causal: bool) -> tuple[int, int]:
@@ -200,12 +201,9 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
-        spec_config = vllm_config.speculative_config
-        target = getattr(spec_config, "target_model_config", None)
         self.supports_draft_decode_metadata_update = (
-            FlashAttentionNpu3Model.QWEN3 in get_current_hardware_profile().flash_attn_npu_3_models
-            and getattr(spec_config, "method", None) in ("eagle3", "mtp")
-            and "Qwen3ForCausalLM" in (getattr(getattr(target, "hf_config", None), "architectures", None) or ())
+            supports_in_graph_draft_tiling(vllm_config.speculative_config)
+            and FlashAttentionNpu3Model.QWEN3 in get_current_hardware_profile().flash_attn_npu_3_models
             and not self.use_pcp
             and vllm_config.parallel_config.decode_context_parallel_size == 1
         )
