@@ -50,7 +50,11 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_checkpoint import (
+    ensure_gdn_checkpoint_workspace,
+    export_fla_checkpoint_states,
+    run_gdn_checkpoint_prefill,
+)
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
     fused_gdn_prepare,
@@ -73,6 +77,28 @@ def _get_fla_gdn_prefill_op():
     except ImportError:
         return None
     return chunk_gated_delta_rule_fwd
+
+
+def _fla_prefill_exports_checkpoints(fused_fwd, state_dtype: torch.dtype) -> bool:
+    """BF16 FLA states match a BF16 cache. Wider caches keep the Triton recurrence."""
+    if fused_fwd is None or state_dtype != torch.bfloat16:
+        return False
+    try:
+        return "return_intermediate_states" in signature(fused_fwd).parameters
+    except (TypeError, ValueError):
+        # Older binaries may expose a callable without a Python signature.
+        return False
+
+
+def _partition_packed_gdn_tokens(value, dim, packed_indices, spec_count, order=0):
+    if order:
+        other = value.size(dim) - spec_count
+        if order > 0:
+            return value.split((spec_count, other), dim)
+        rest, spec = value.split((other, spec_count), dim)
+        return spec, rest
+    packed = value.index_select(dim, packed_indices)
+    return packed.narrow(dim, 0, spec_count), packed.narrow(dim, spec_count, packed.size(dim) - spec_count)
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:
@@ -697,12 +723,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and _supports_fused_recurrent_gdn()
         )
 
+        # Mixed prefill/decode layers share one partition of the token rows.
+        token_order = getattr(attn_metadata, "gdn_token_order", 0)
+        packed_token_indices = getattr(attn_metadata, "gdn_packed_token_indices", None)
         # 1. Convolution sequence transformation
         conv_weights_T = _get_packed_conv_weights(self)
         if has_spec_decode:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
+            elif packed_token_indices is not None:
+                mixed_qkv_spec, mixed_qkv_non_spec = _partition_packed_gdn_tokens(
+                    mixed_qkv, 0, packed_token_indices, spec_token_indx.numel(), token_order
+                )
             else:
                 mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
                 mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
@@ -938,7 +971,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 g, beta = a.unsqueeze(0), b.unsqueeze(0)
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
-            if is_mixed_batch:
+            if is_mixed_batch and packed_token_indices is not None:
+                spec_count = spec_token_indx.numel()
+                g_spec, g_non_spec = _partition_packed_gdn_tokens(g, 1, packed_token_indices, spec_count, token_order)
+                beta_spec, beta_non_spec = _partition_packed_gdn_tokens(
+                    beta, 1, packed_token_indices, spec_count, token_order
+                )
+            elif is_mixed_batch:
                 g_spec = g.index_select(1, spec_token_indx)
                 beta_spec = beta.index_select(1, spec_token_indx)
                 g_non_spec = g.index_select(1, non_spec_token_indx)
@@ -1070,6 +1109,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 g_non_spec = g_non_spec[:, num_decode_tokens:]
                 beta_non_spec = beta_non_spec[:, num_decode_tokens:]
 
+            raw_prefill_beta = beta_non_spec if fuse_recurrent and packed_token_indices is not None else None
             if fuse_recurrent:
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
@@ -1085,10 +1125,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             use_checkpoint_prefill = (
                 getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
             )
-            supports_fused_prefill = (
-                query_non_spec.dtype == torch.bfloat16
-                and not use_checkpoint_prefill
-                and (head_sharded_pcp or get_pcp_group().world_size == 1)
+            supports_fused_prefill = query_non_spec.dtype == torch.bfloat16 and (
+                head_sharded_pcp or get_pcp_group().world_size == 1
             )
             use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
                 HardwareCapability.FLA_GDN_PREFILL
@@ -1103,9 +1141,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and query_non_spec.device.type != "cpu"
                 and AscendGatedDeltaNetAttention._probe_fused_chunk()
             )
-            # Keep the same numerical recurrence on cold requests and
-            # cache-hit tails, even when the tail creates no new checkpoint.
-            if use_checkpoint_prefill:
+            # Wider caches and older FLA packages keep the Triton recurrence,
+            # including batches that do not create a new checkpoint.
+            if use_checkpoint_prefill and not _fla_prefill_exports_checkpoints(fla_gdn_prefill_op, ssm_state.dtype):
                 initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,
@@ -1131,12 +1169,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # g = -exp(A_log) * softplus(a + dt_bias), computed above.
                 beta_fla = beta_non_spec
                 if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
-                    beta_fla = b.unsqueeze(0)
-                    if has_spec_decode:
-                        beta_fla = beta_fla.index_select(1, non_spec_token_indx)
-                    if split_non_spec:
-                        beta_fla = beta_fla[:, num_decode_tokens:]
-                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
+                    if raw_prefill_beta is not None:
+                        beta_fla = raw_prefill_beta
+                    else:
+                        beta_fla = b.unsqueeze(0)
+                        if has_spec_decode:
+                            beta_fla = beta_fla.index_select(1, non_spec_token_indx)
+                        if split_non_spec:
+                            beta_fla = beta_fla[:, num_decode_tokens:]
+                # Reuse this prefill for checkpoint export. Ask for chunk states
+                # only when this batch has a checkpoint target.
+                prefill_checkpoint = attn_metadata.checkpoint if use_checkpoint_prefill else None
+                core_attn_out_non_spec, last_recurrent_state, *chunk_states = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
                     v=value_non_spec,
@@ -1146,12 +1190,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
                     fused_fwd=fla_gdn_prefill_op,
+                    return_intermediate_states=prefill_checkpoint is not None,
                 )
-                scatter_ssm_states_(
-                    ssm_state,
-                    prefill_state_indices,
-                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
-                )
+                stored = False
+                if prefill_checkpoint is not None:
+                    stored = export_fla_checkpoint_states(
+                        self, attn_metadata, raw_prefill_qkv, chunk_states[0], last_recurrent_state
+                    )
+                if stored is not True:
+                    scatter_ssm_states_(
+                        ssm_state,
+                        prefill_state_indices,
+                        last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                    )
             elif use_fused_chunk:
                 # Gather only the selected rows. Generic advanced indexing first
                 # materializes the complete cache when ssm_state has a padded
@@ -1241,7 +1292,20 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
-        if has_spec_decode and core_attn_out_non_spec is not None:
+        if (
+            packed_token_indices is not None
+            and core_attn_out_non_spec is not None
+            and core_attn_out.is_contiguous()
+            and core_attn_out.dtype == core_attn_out_non_spec.dtype == core_attn_out_spec.dtype
+        ):
+            merged_view = core_attn_out[:num_actual_tokens]
+            if token_order:
+                spec, prefill = core_attn_out_spec.squeeze(0), core_attn_out_non_spec.squeeze(0)
+                torch.cat((spec, prefill) if token_order > 0 else (prefill, spec), dim=0, out=merged_view)
+            else:
+                merged_view.index_copy_(0, spec_token_indx, core_attn_out_spec.squeeze(0))
+                merged_view.index_copy_(0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0))
+        elif has_spec_decode and core_attn_out_non_spec is not None:
             merged_out = torch.empty(
                 (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
                 dtype=core_attn_out_non_spec.dtype,
