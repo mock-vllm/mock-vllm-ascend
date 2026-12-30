@@ -128,6 +128,7 @@ def test_guided_auto_routes_structured_output_backends(vllm_runner):
 
     assert outputs is not None
     assert outputs[0] is not None
+    assert outputs[0].outputs[0].finish_reason != "error"
 
     guidance_params = SamplingParams(
         temperature=0.0,
@@ -139,6 +140,7 @@ def test_guided_auto_routes_structured_output_backends(vllm_runner):
     if vllm_version_is("0.34.0"):
         with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
             vllm_runner.model.generate(inputs, sampling_params=guidance_params)
+        assert vllm_runner.model.llm_engine.get_num_unfinished_requests() == 0
     else:
         outputs = vllm_runner.model.generate(inputs, sampling_params=guidance_params)
         output_json = json.loads(outputs[0].outputs[0].text)

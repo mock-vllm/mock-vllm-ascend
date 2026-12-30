@@ -513,23 +513,24 @@
 # ** 19. File: platform/patch_structured_output.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
-#      `vllm.v1.structured_output.StructuredOutputManager.grammar_init`
 #    Why:
-#       vLLM v0.34.0 uses one engine-level backend, while `backend=auto`
-#       resolves the backend per request. After one request initializes
-#       `xgrammar`, a later request that resolves to `guidance` can still reach
-#       the initialized `xgrammar` backend and crash during grammar compilation.
+#       vLLM v0.34.0 already rejects mixed backends in
+#       `StructuredOutputManager.grammar_init` (vLLM #49625), but offline
+#       `LLM.generate()` still registers requests before EngineCore validation:
+#       multiprocessing mode surfaces an empty `finish_reason="error"` output
+#       instead of `VLLMValidationError`, and in-process mode leaks the
+#       unfinished request state in `OutputProcessor`.
 #    How:
 #       Record the first resolved backend on the structured-output config and
-#       reject later requests that resolve to a different backend. Also guard
-#       `grammar_init` so requests that bypass API-side validation fail before
-#       backend grammar compilation.
+#       reject later requests that resolve to a different backend during
+#       frontend validation before request admission.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/issues/43920
+#       https://github.com/vllm-project/vllm/pull/49625
 #       https://github.com/vllm-project/vllm/pull/67335
 #    Future Plan:
-#       Main uses native per-request backend routing. Remove the backend locks
-#       when v0.34.0 support is dropped.
+#       Main uses native per-request backend routing. Remove this frontend
+#       backend lock when v0.34.0 support is dropped.
 #
 #   2. `xgrammar.GrammarCompiler.compile_json_schema`
 #    Why:
