@@ -1,0 +1,8 @@
+pr: 25938
+entries:
+  - category: bugfix
+    text: 'Ascend process groups now honor `--cpu-distributed-timeout-seconds`. Previously the
+      option was ignored and CPU (Gloo) collectives always used the 30 minute default, so a
+      weight load that made ranks wait longer than that failed with "Timed out waiting
+      1800000ms for recv operation to complete". Deployments that load weights from slow
+      storage should set the option above their longest weight-loading time.'
