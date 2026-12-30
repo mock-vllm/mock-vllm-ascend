@@ -59,6 +59,7 @@ class MambaCopyKVConnector(KVConnector):
 
     def __init__(self, connector: KVConnector, copy_mamba_state: Callable[[], None]) -> None:
         self._connector = connector
+        self.requires_step_completion = getattr(connector, "requires_step_completion", False)
         self._copy_mamba_state = copy_mamba_state
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
@@ -100,6 +101,7 @@ class C8VScaleKVConnector(KVConnector):
         static_forward_context: dict[str, Any],
     ) -> None:
         self._connector = connector
+        self.requires_step_completion = getattr(connector, "requires_step_completion", False)
         self._entries: list[tuple[torch.Tensor, torch.Tensor, int, int]] = []
         num_blocks = kv_cache_config.num_blocks
         if num_blocks <= 0:
