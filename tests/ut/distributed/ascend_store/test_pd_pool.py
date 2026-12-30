@@ -350,6 +350,7 @@ def test_pd_adopts_per_group_attention_hits_and_restores_state():
             block_size=4,
             hash_block_size=2,
             state=state,
+            has_partial_content=lambda start, remainder: True,
             objects=lambda start, block, key: [(group, start, block)],
             partial_objects=lambda start, block, key, remainder: [(group, start, block, remainder)],
         )
@@ -796,10 +797,18 @@ def test_protected_handoff_pins_full_blocks_and_tail_for_native_ttl(monkeypatch,
     full = ReqMeta(
         "p", block_ids_by_group=[[1, 2]], block_hashes=req.block_hashes, can_save=True, save_end_token=(length // 4) * 4
     )
-    meta = PoolPDMetadata(step(full), tails=[req])
+    empty = PoolPDRequest("empty", 0, "empty", [[]], [], handoff_ttl_s=60)
+    meta = PoolPDMetadata(step(full), tails=[empty, req])
     worker.prepare(meta)
     worker.start_load(meta)
     monkeypatch.setattr(backend, "batch_get_key_info", lambda *a, **k: pytest.fail("handoff queried copy addresses"))
+    readable = backend.batch_is_readable
+
+    def check_readable(keys):
+        assert keys, "Empty handoffs must not query the backend"
+        return readable(keys)
+
+    monkeypatch.setattr(backend, "batch_is_readable", check_readable)
     worker.finish()
     keys = {p.key for p in worker._plans(req, tail_only=False, writing=True)}
     assert keys == set(worker._plans(req, tail_only=False, writing=True, keys_only=True))
@@ -829,9 +838,14 @@ def test_consumer_accepts_readable_handoff(monkeypatch):
 
 
 @pytest.mark.parametrize("full", [False, True])
-def test_pd_allocation_failure_propagates_and_cleans_up(monkeypatch, full):
+@pytest.mark.parametrize("mock_soft_pin", [False, True])
+def test_pd_allocation_failure_propagates_and_cleans_up(monkeypatch, full, mock_soft_pin):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
+    if mock_soft_pin:
+        # Match the production backend: even missing keys return success.
+        monkeypatch.setattr(backend, "soft_pin_add", lambda keys, ttl: [0] * len(keys))
+        monkeypatch.setattr(backend, "soft_pin_dec", lambda keys: [0] * len(keys))
     common, _ = transfer(backend, 2, 0, False, True)
     worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0))
     worker.handoff_store_tp = 4
@@ -869,7 +883,7 @@ def test_pd_allocation_failure_propagates_and_cleans_up(monkeypatch, full):
     metadata = PoolPDMetadata(step(*saves), tails=[good, bad])
     if full:
         worker.prepare(metadata)
-        with pytest.raises(RuntimeError, match="MemCache handoff soft pin failed"):
+        with pytest.raises(RuntimeError, match="handoff has unpublished objects"):
             worker.finish()
     else:
         with pytest.raises(MemCacheAllocationError):
